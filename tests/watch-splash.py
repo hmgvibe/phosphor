@@ -34,8 +34,10 @@ def judge(frame, points, final):
     at = lambda x, y: d[3 * (y * w + x):3 * (y * w + x) + 3]
     hit = sum(near(at(w // 2 + x, h // 2 + y), INK) for x, y in points) / len(points)
     bx, by = final[0] // 2, final[1] // 2
-    out = any(max(d[3 * i:3 * i + 3]) > 0x50 for i in range(0, w * h, 13)
-              if abs(i % w - w // 2) > bx or abs(i // w - h // 2) > by)
+    lit = [(i % w, i // w) for i in range(0, w * h, 13) if max(d[3 * i:3 * i + 3]) > 0x50
+           and (abs(i % w - w // 2) > bx or abs(i // w - h // 2) > by)]
+    # 虛擬機有模擬滑鼠，Sway 一啟動就畫出游標；Surface 沒接滑鼠就沒有。只有游標大小的亮點不算
+    out = any(max(v) - min(v) > 48 for v in zip(*lit))
     return hit, out
 
 

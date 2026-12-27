@@ -25,10 +25,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y mmdebstrap debian-archive-keyring curl gpg fdisk e2fsprogs dosfstools mtools uuid-runtime git zstd xz-utils qemu-system-x86 ovmf netpbm ffmpeg
       - name: Build image
+        id: build
         run: sudo MIRROR=http://deb.debian.org/debian VERSION=$((GITHUB_RUN_NUMBER + 100)) bash ./build.sh
       - name: Boot test
         run: sudo bash tests/boot-test.sh out/surface-display.img boot-test
       - name: Install test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}   # 開機測試沒過也跑，一次看完；有任何失敗都不會發布
         run: sudo bash tests/install-test.sh out/surface-display.img boot-test out/phosphor-$((GITHUB_RUN_NUMBER + 100)).tar.zst
       - name: Keep boot test results
         if: always()
