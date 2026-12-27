@@ -52,7 +52,7 @@ for i in "$R"/boot/initrd.img-*; do
   for f in themes/phosphor/phosphor.script plymouth/script.so renderers/drm.so sbin/plymouthd; do
     grep -q "$f\$" <<< "$list" || { echo "  $v 缺 $f" >&2; fail=1; }
   done
-  extra=$(grep -E '\.(ttc|otf|ttf)$|drivers/gpu/drm/.*\.ko|firmware/(i915|xe)/' <<< "$list" | head -3)
+  extra=$(grep -E '\.(ttc|otf|ttf)$|drivers/gpu/drm/.*\.ko|firmware/(i915|xe)/' <<< "$list" | sed -n 1,3p)
   [ -z "$extra" ] || { echo "  $v 有不需要的檔案：$extra" >&2; fail=1; }
   echo "  $v $(du -m "$i" | cut -f1) MB"
 done

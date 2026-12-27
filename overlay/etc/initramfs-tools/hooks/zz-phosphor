@@ -7,6 +7,14 @@ case "${1:-}" in prereqs) echo "$PREREQ"; exit 0 ;; esac
 [ -n "${DESTDIR:-}" ] || exit 1
 rm -rf "$DESTDIR/usr/share/fonts" "$DESTDIR/etc/fonts" "$DESTDIR/var/cache/fontconfig" \
   "$DESTDIR/usr/share/plymouth/debian-logo.png" "$DESTDIR/usr/share/plymouth/themes/phosphor/final.png"
+# 模組不是馬上複製：先記在清單裡，所有 hook 跑完才一起複製，所以要從清單拿掉
+drm=$(mktemp)
+find "/lib/modules/${version:?}/kernel/drivers/gpu/drm" -name '*.ko*' -printf '%f\n' | sed 's/\.ko.*//' > "$drm"
+if [ -s "$drm" ] && [ -s "${__MODULES_TO_ADD:-}" ]; then
+  grep -vxFf "$drm" "$__MODULES_TO_ADD" > "$drm.keep" || true
+  cat "$drm.keep" > "$__MODULES_TO_ADD"
+fi
+rm -f "$drm" "$drm.keep"
 for lib in "$DESTDIR/lib" "$DESTDIR/usr/lib"; do
   rm -rf "$lib"/modules/*/kernel/drivers/gpu/drm "$lib/firmware/i915" "$lib/firmware/xe"
 done
