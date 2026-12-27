@@ -64,6 +64,10 @@ def main(mon, serial, final_path, tmp):
             dirty += bool(out)
             if full == 1:
                 shutil.copy(shot, os.path.join(tmp, "splash.ppm"))
+            if out and dirty == 1:
+                shutil.copy(shot, os.path.join(tmp, "splash-dirty.ppm"))   # 留下來看混進了什麼
+        elif full and hit < .1 and not os.path.exists(os.path.join(tmp, "splash-gap.ppm")):
+            shutil.copy(shot, os.path.join(tmp, "splash-gap.ppm"))         # 動畫中途消失的那一張
         with open(serial, "rb") as f:
             if b"SMOKE-BEGIN" in f.read() or (full and hit < .1 and out is True):
                 break       # 動畫已經換成主畫面

@@ -118,7 +118,7 @@ ffprobe -v error -count_frames -show_entries stream=codec_name,width,height,nb_r
 echo "鏡頭串流：$(cat "$W/camera.txt")，錯誤 $(wc -l < "$W/camera.err") 行"; head -5 "$W/camera.err"
 ffmpeg -v error -i "$W/camera.mp4" -frames:v 1 -y "$OUT/camera.png" || true
 tr -d '\r' < "$OUT/serial.txt" | sed -n '/AUTO-BEGIN/,/AUTO-END/p'
-for n in splash first home host back power find; do
+for n in splash splash-dirty splash-gap first home host back power find; do
   if [ -s "$W/$n.ppm" ]; then pnmtopng "$W/$n.ppm" > "$OUT/$n.png"; fi
 done
 
