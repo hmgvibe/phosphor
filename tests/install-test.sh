@@ -8,7 +8,8 @@ OUT=${2:?需要輸出資料夾}
 PKG=$(realpath "${3:?需要更新檔}")
 mkdir -p "$OUT"
 W=$(mktemp -d /var/tmp/install-test.XXXXXX)
-QPID= WEB=
+QPID=''
+WEB=''
 cleanup() { for p in $QPID $WEB; do kill "$p" 2>/dev/null || true; done; rm -rf "$W"; }
 trap cleanup EXIT
 cp --sparse=always "$IMG" "$W/usb.img"
