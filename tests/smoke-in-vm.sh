@@ -33,18 +33,21 @@ runuser -u display -- systemctl --no-ask-password start surface-camera.service &
 echo "camera_modules=$(lsmod | grep -cE '^(intel_ipu6|intel_ipu6_isys|ov5693|ov8865|dw9719) ')"
 modinfo -n intel-ipu6
 runuser -u display -- python3 - <<'EOF'
-import importlib.machinery, importlib.util, time, gi
+import faulthandler, importlib.machinery, importlib.util, time, gi
+faulthandler.dump_traceback_later(60, exit=True)   # 卡住就印出停在哪裡，後面的測試才不會錯開
 gi.require_version("Gst", "1.0"); gi.require_version("Gdk", "4.0"); gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, Graphene, Gsk, Gst, Gtk
 loader = importlib.machinery.SourceFileLoader("ui", "/usr/local/bin/surface-ui")
 ui = importlib.util.module_from_spec(importlib.util.spec_from_loader("ui", loader)); loader.exec_module(ui)
-Gst.init(None); got = []
+Gst.init(None); got = {"n": 0}
+def keep(*a):   # 測試影像沒有限速，每張 5 MB，全部留著會把記憶體用完
+    got["n"] += 1; got["last"] = a
 print("camera_plugin=%s" % ("ok" if Gst.ElementFactory.make("libcamerasrc").find_property("saturation") else "missing"))
-p = ui.camera_pipeline(Gst, Gst.ElementFactory.make("videotestsrc"), (1296, 972), lambda *a: got.append(a))
+p = ui.camera_pipeline(Gst, Gst.ElementFactory.make("videotestsrc"), (1296, 972), keep)
 p.set_state(Gst.State.PLAYING); time.sleep(3); p.set_state(Gst.State.NULL)
-w, h, data = got[-1]
+w, h, data = got["last"]
 Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8A8, GLib.Bytes.new(data), w * 4)
-print("camera_frames=%s" % ("ok" if (w, h, len(data)) == (1296, 972, 1296 * 972 * 4) and len(got) > 20 else (w, h, len(data), len(got))))
+print("camera_frames=%s" % ("ok" if (w, h, len(data)) == (1296, 972, 1296 * 972 * 4) and got["n"] > 20 else (w, h, len(data), got["n"])))
 # 鏡像：左紅右藍的圖畫出來要變成左藍右紅，而且置中
 Gtk.init()
 r = Gsk.CairoRenderer(); r.realize_for_display(Gdk.Display.get_default())
@@ -74,6 +77,7 @@ except ConnectionError: got = b""
 print("share_refuse=%s" % ("ok" if got == b"" else "bad"))
 EOF
 journalctl -b -u camshare --no-pager | tail -4
+echo "--- 記憶體不足"; dmesg | grep -iE "out of memory|oom-kill" | tail -n 5
 echo "--- failed"; systemctl --failed --no-legend --plain
 echo "--- sway.log"; tail -n 25 /home/display/.local/state/sway.log
 echo "--- journal"; journalctl -b -p warning --no-pager | grep -v RTKit | tail -n 40

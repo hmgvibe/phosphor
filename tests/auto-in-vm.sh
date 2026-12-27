@@ -77,4 +77,5 @@ want blank2 "start stream,error-dialog,screen-off,screen-on,screen-off" 50
 rm -f $F/cut; host
 want resume "start stream,error-dialog,screen-off,screen-on,screen-off,screen-on,start stream" 30
 tail -n 15 /home/display/.local/state/sway.log
+dmesg | grep -iE "out of memory|oom-kill" | tail -n 5
 echo AUTO-END
