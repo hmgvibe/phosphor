@@ -1,0 +1,98 @@
+# Phosphor 開機動畫。由 tools/make-splash.py 產生，要改請改那裡。每秒 50 張。
+Window.SetBackgroundTopColor(0.0627, 0.0784, 0.0941);
+Window.SetBackgroundBottomColor(0.0627, 0.0784, 0.0941);
+DRAW = 40;
+RISE = 20;
+for (i = 0; i < DRAW; i++) P[i] = Image("p" + i + ".png");
+for (i = 0; i < RISE; i++) S[i] = Image("s" + i + ".png");
+L[0].image = Image("h.png");
+L[0].x = -346;
+L[1].image = Image("o.png");
+L[1].x = -212;
+L[2].image = Image("s.png");
+L[2].x = -76;
+L[3].image = Image("p.png");
+L[3].x = 46;
+L[4].image = Image("h.png");
+L[4].x = 182;
+L[5].image = Image("o.png");
+L[5].x = 316;
+L[6].image = Image("r.png");
+L[6].x = 452;
+COUNT = 7;
+glow = Sprite(Image("glow.png"));
+sun = Sprite();
+mark = Sprite();
+glow.SetOpacity(0);
+for (i = 0; i < COUNT; i++) {
+  L[i].sprite = Sprite(L[i].image);
+  L[i].sprite.SetOpacity(0);
+}
+t = 0;
+
+fun ease(x) {
+  if (x < 0) x = 0;
+  if (x > 1) x = 1;
+  return x * x * (3 - 2 * x);
+}
+
+# line：輪廓畫到第幾張；rise：太陽升到第幾張，-1 是還沒出來；slide：0 在中央，1 在名字左邊
+fun show(line, rise, slide, light) {
+  cx = Window.GetX() + Window.GetWidth() / 2;
+  cy = Window.GetY() + Window.GetHeight() / 2;
+  x = Math.Int(cx + -85 + (-538 - -85) * slide);
+  y = Math.Int(cy + -120);
+  if (line >= 0) {
+    mark.SetImage(P[line]);
+    mark.SetPosition(x, y, 20);
+    mark.SetOpacity(1);
+  } else mark.SetOpacity(0);
+  if (rise >= 0) {
+    sun.SetImage(S[rise]);
+    sun.SetPosition(x, y, 10);
+    sun.SetOpacity(1);
+  } else sun.SetOpacity(0);
+  glow.SetPosition(x + -145, y + -140, 1);
+  glow.SetOpacity(light);
+}
+
+fun letters(from) {
+  for (i = 0; i < COUNT; i++) {
+    k = ease((t - from - i * 4) / 20);
+    L[i].sprite.SetPosition(Math.Int(Window.GetX() + Window.GetWidth() / 2 + L[i].x - 30 * (1 - k)),
+                            Math.Int(Window.GetY() + Window.GetHeight() / 2 + -120), 20);
+    L[i].sprite.SetOpacity(k);
+  }
+}
+
+fun boot() {
+  line = t;
+  if (line > DRAW - 1) line = DRAW - 1;
+  rise = t - DRAW;
+  if (rise < 0) rise = -1;
+  if (rise > RISE - 1) rise = RISE - 1;
+  light = 0.55 * ease((t - DRAW) / 30);
+  if (t > 128) light = 0.55 + 0.3 * Math.Sin((t - 128) / 26);   # 還沒開好就緩緩呼吸，約 3.3 秒一次
+  show(line, rise, ease((t - 58) / 26), light);
+  letters(80);
+}
+
+# 關機：太陽落下，輪廓收回
+fun shutdown() {
+  rise = RISE - 1 - t;
+  if (rise < 0) rise = -1;
+  line = DRAW - 1;
+  if (t > 16) line = DRAW - 1 - (t - 16) * 2;
+  if (line < 0) line = -1;
+  show(line, rise, 0, 0.55 * (1 - ease(t / 20)));
+}
+
+mode = Plymouth.GetMode();
+fun refresh() {
+  if (Window.GetWidth() > 0) {
+    if (mode == "shutdown" || mode == "reboot") shutdown();
+    else boot();
+    global.t++;
+  }
+}
+Plymouth.SetRefreshFunction(refresh);

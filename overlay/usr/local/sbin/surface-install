@@ -1,0 +1,166 @@
+#!/bin/bash
+# 把隨身碟上的系統（包括設定）搬到 Surface 內建硬碟。會清空整個內建硬碟。
+# 用法：surface-install info     顯示目標硬碟，不改動任何東西
+#       surface-install run      由 surface-install.service 執行，要有畫面上確認過的硬碟識別碼才會動手
+#       surface-install protect  把內建硬碟設回唯讀
+set -Eeuo pipefail
+export LC_ALL=C.UTF-8
+SYS=${SYS:-/sys} RUN=${RUN:-/run} ETC=${ETC:-/etc}
+WORK=$RUN/surface-install
+MIN_GB=20
+stage="檢查"
+mode=${1:-}
+
+status() { mkdir -p "$WORK"; echo "$1|$2" > "$WORK/status.new"; mv -f "$WORK/status.new" "$WORK/status"; echo "$1% $2"; }
+die() { trap - ERR; echo "$1" >&2; [ "$mode" != run ] || status error "$1"; exit 1; }
+trap 'die "$stage時發生錯誤（第 $LINENO 行）。隨身碟沒有改動，仍然可以用。"' ERR
+
+find_target() { # 只接受：從 USB 開機，而且剛好有一個 NVMe 硬碟
+  [ ! -e "$ETC/phosphor-installed" ] || die "系統已經安裝在內建硬碟。"
+  part=$(findmnt -no SOURCE /)
+  boot=$(lsblk -no PKNAME "$part" | head -1)
+  [ "$(lsblk -dno TRAN "/dev/$boot" | tr -d ' ')" = usb ] || die "目前不是從隨身碟開機，不能安裝。"
+  mapfile -t disks < <(lsblk -dnro NAME,TYPE,TRAN | awk '$2 == "disk" && $3 == "nvme" {print $1}')
+  [ "${#disks[@]}" = 1 ] || die "應該要有 1 個內建硬碟，實際找到 ${#disks[@]} 個，為了安全不安裝。"
+  name=${disks[0]}
+  disk=/dev/$name
+  size=$(lsblk -dnbo SIZE "$disk" | tr -d ' ')
+  [ "$size" -ge $((MIN_GB * 1000000000)) ] || die "內建硬碟太小。"
+  model=$(xargs < "$SYS/block/$name/device/model")
+  id="$(tr -d ' ' < "$SYS/block/$name/device/serial")-$size"
+}
+
+check_ready() {
+  local p
+  if lsblk -nro MOUNTPOINTS "$disk" | grep -q '[^[:space:]]'; then die "內建硬碟正在使用中，不能安裝。"; fi
+  mountpoint -q /boot/efi || die "找不到隨身碟的開機分割區。"
+  for p in "$SYS"/class/power_supply/*; do
+    [ "$(cat "$p/type" 2>/dev/null)" = Mains ] || continue
+    [ "$(cat "$p/online")" = 1 ] || die "請先接上電源再安裝。"
+  done
+}
+
+info() {
+  local content fs
+  find_target
+  fs=$(lsblk -nro FSTYPE,LABEL,PARTTYPE "$disk")
+  case $fs in
+    *BitLocker*) content="Windows（BitLocker 加密）" ;;
+    *ntfs*|*ebd0a0a2-b9e5-4433-87c0-68b6b72699c7*) content="Windows 或其他資料" ;;
+    *surface-root*) content="先前安裝的 Phosphor" ;;
+    *[![:space:]]*) content="其他資料" ;;
+    *) content="沒有資料" ;;
+  esac
+  printf 'model=%s\ngb=%s\ncontent=%s\nid=%s\n' "$model" "$((size / 1000000000))" "$content" "$id"
+}
+
+protect() {
+  local d
+  rm -f "$WORK/allow"
+  [ ! -e "$ETC/phosphor-installed" ] || return 0
+  for d in /dev/nvme*n*; do [ ! -b "$d" ] || blockdev --setro "$d"; done
+}
+
+copy_system() { # 顯示進度的複製
+  local total used pid
+  total=$(df -BM --output=used "$WORK/old" | tail -1 | tr -dc 0-9)
+  (
+    trap - ERR; set +e
+    # 執行中的系統會有檔案變動，tar 回傳 1 是正常的；2 才是錯誤
+    tar -C "$WORK/old" --one-file-system --numeric-owner --xattrs --xattrs-include='*' --acls \
+      --exclude='./var/log/journal/*' --exclude='./tmp/*' --exclude='./var/tmp/*' --exclude='./var/lib/systemd/random-seed' -cf - . |
+      tar -C "$WORK/new" --numeric-owner --xattrs --xattrs-include='*' --acls -xpf -
+    rc=("${PIPESTATUS[@]}")
+    [ "${rc[0]}" -le 1 ] && [ "${rc[1]}" = 0 ]
+  ) &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    used=$(df -BM --output=used "$WORK/new" | tail -1 | tr -dc 0-9)
+    p=$((5 + used * 70 / total))
+    status $((p > 75 ? 75 : p)) "正在複製系統和設定"
+    sleep 1
+  done
+  wait "$pid" || die "複製系統時發生錯誤。隨身碟沒有改動，仍然可以用。"
+}
+
+run() {
+  local request want uuid_a uuid_b esp_id slot root_mb k old
+  request="$RUN/user/$(id -u display)/surface-install"
+  want=$(head -c 200 "$request" 2>/dev/null || true)
+  rm -f "$request"
+  status 0 "正在檢查內建硬碟"
+  find_target
+  [ -n "$want" ] && [ "$want" = "$id" ] || die "畫面上確認的硬碟和實際的不同，沒有安裝。"
+  check_ready
+
+  stage="清空內建硬碟"
+  status 1 "正在清空內建硬碟"
+  touch "$WORK/allow"      # 暫停唯讀保護，見 udev 規則；結束時由 protect 恢復
+  for d in "$disk" "$disk"p*; do [ ! -b "$d" ] || blockdev --setrw "$d"; done
+  wipefs -qaf "$disk"
+  blkdiscard -f "$disk" 2>/dev/null || true
+  # 兩個一樣大的系統區，更新時輪流使用，見 surface-slot
+  root_mb=$(((size / 1048576 - 1024) / 2))
+  [ "$root_mb" -le 16384 ] || root_mb=16384
+  sfdisk -q --wipe always "$disk" <<EOF
+label: gpt
+size=512MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="phosphor-esp"
+size=${root_mb}MiB, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name="phosphor-a"
+size=${root_mb}MiB, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name="phosphor-b"
+EOF
+  udevadm settle
+  for d in "$disk" "${disk}p1" "${disk}p2" "${disk}p3"; do blockdev --setrw "$d"; done
+  # 一定要用新的識別碼，隨身碟還插著時才不會認錯
+  uuid_a=$(cat /proc/sys/kernel/random/uuid)
+  uuid_b=$(cat /proc/sys/kernel/random/uuid)
+  esp_id=$(od -An -N4 -tx4 /dev/urandom | tr -d ' ' | tr a-f A-F)
+  mkfs.vfat -F 32 -n PHOSPHOR -i "$esp_id" "${disk}p1" > /dev/null
+  esp_id=${esp_id:0:4}-${esp_id:4:4}
+  mkfs.ext4 -q -F -L surface-root -U "$uuid_a" -m 1 -O ^metadata_csum_seed,^orphan_file "${disk}p2"
+  mkfs.ext4 -q -F -L surface-root -U "$uuid_b" -m 1 -O ^metadata_csum_seed,^orphan_file "${disk}p3"
+
+  stage="複製系統"
+  mkdir -p "$WORK/old" "$WORK/new"
+  mount --bind / "$WORK/old"        # 只看得到系統分割區本身，不含其他掛載
+  mount -o noatime "${disk}p2" "$WORK/new"
+  copy_system
+
+  stage="設定開機"
+  status 78 "正在設定開機"
+  new=$WORK/new
+  slot=$new/usr/local/sbin/surface-slot
+  bash "$slot" write "$new" "$uuid_a" "$uuid_a" "$uuid_b" "$esp_id"
+  mount "${disk}p1" "$new/boot/efi"
+  cp -r /boot/efi/EFI "$new/boot/efi/"
+  [ ! -e /boot/efi/surface.cer ] || cp /boot/efi/surface.cer "$new/boot/efi/"
+  bash "$slot" esp "$new/boot/efi" "$uuid_a" "$uuid_b" "$esp_id"
+  sync
+  umount "$new/boot/efi" "$new"
+
+  stage="核對檔案"
+  status 82 "正在核對檔案"
+  e2fsck -fn "${disk}p2" > /dev/null 2>&1
+  fsck.vfat -n "${disk}p1" > /dev/null
+  mount -o ro "${disk}p2" "$new"    # 重新掛載，讀到的才是硬碟上的內容
+  for d in usr opt; do
+    diff -rq --no-dereference "$WORK/old/$d" "$new/$d"
+  done
+  for k in "$WORK"/old/boot/vmlinuz-* "$WORK"/old/boot/initrd.img-*; do cmp "$k" "$new/boot/${k##*/}"; done
+  umount "$new" "$WORK/old"
+
+  # 韌體的開機項目。不成功也沒關係，韌體會用通用路徑 EFI/BOOT/BOOTX64.EFI
+  stage="設定韌體開機項目"
+  if [ -d "$SYS/firmware/efi/efivars" ]; then
+    for old in $(efibootmgr 2>/dev/null | sed -n 's/^Boot\([0-9A-F]\{4\}\)\*\{0,1\} Phosphor.*/\1/p'); do efibootmgr -q -b "$old" -B || true; done
+    efibootmgr -q -c -d "$disk" -p 1 -L Phosphor -l '\EFI\BOOT\BOOTX64.EFI' || echo "沒有加入韌體開機項目，改用通用路徑"
+  fi
+  sync
+  status 100 "安裝完成"
+}
+
+case "$mode" in
+  info) info ;;
+  run) run ;;
+  protect) protect ;;
+  *) sed -n '3,5p' "$0"; exit 2 ;;
+esac

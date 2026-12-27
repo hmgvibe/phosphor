@@ -1,0 +1,1279 @@
+#!/usr/bin/python3
+"""Surface 顯示器的觸控主畫面：時鐘、連線、Wi-Fi、檢查、關機。"""
+import glob
+import http.client
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "surface-display")
+HOST_FILE = os.path.join(CONF, "host")
+QUALITY_FILE = os.path.join(CONF, "quality")
+AUTO_FILE = os.path.join(CONF, "auto")  # 內容是 off 時不自動連線
+CAMERA_FILE = os.path.join(CONF, "camera")  # 傳到主電腦要用的鏡頭和色彩，例如 CAMF 0
+SHARE_FILE = os.path.join(CONF, "camera-share")  # 內容是 on 時可以傳到主電腦
+RUN_DIR = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+IDLE_FILE = os.path.join(RUN_DIR, "surface-idle")        # swayidle：5 秒沒有操作
+CLI_FILE = os.path.join(RUN_DIR, "surface-cli-stream")   # surface-session：主畫面開的串流正在跑
+MANUAL_FILE = os.path.join(RUN_DIR, "surface-manual")    # surface-session：使用者自己離開
+LOG_FILE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "moonlight.log")
+
+# 代號、名稱、說明。實際參數在 surface-session，tests/test_static.py 會核對兩邊一致。
+QUALITY = [
+    ("wifi", "省頻寬", "1824 × 1216　15 Mbps"),
+    ("full", "全解析度", "2736 × 1824　40 Mbps"),
+    ("full444", "最清晰", "2736 × 1824　4:4:4　80 Mbps"),
+]
+
+LIBCAMERA_LOG = os.path.expanduser("~/.local/state/libcamera.log")  # 留到下次開機，可從隨身碟讀出來查問題
+CAMERA_LOG = "/run/surface-camera.log"
+CAMERA_LIVE = os.path.join(RUN_DIR, "surface-camera-live")  # 存在：正在傳到主電腦
+# 前面的不能用就自動換下一個。1280x720 以下會換成感光元件的低解析度模式，實測 640x480 會爆閃，所以不提供
+CAMERA_SIZES = [(1920, 1080), (1296, 972)]
+CAMERA_COLORS = [("標準", 1.0), ("鮮豔", 1.3), ("更鮮豔", 1.6)]  # 色彩校正之後再乘上的飽和度
+
+
+def camera_order(names):
+    """前鏡頭排第一。名稱是韌體裡的路徑，前鏡頭是 CAMF，後鏡頭是 CAMR。"""
+    return sorted(names, key=lambda n: ("CAMF" not in n, n))
+
+
+def camera_names(Gst):
+    monitor = Gst.DeviceMonitor()
+    monitor.add_filter("Source/Video", None)
+    monitor.start()
+    names = [d.get_display_name() for d in monitor.get_devices()]
+    monitor.stop()
+    return camera_order(names)
+
+
+def read_camera():
+    """回傳 (鏡頭代號, 色彩編號)。"""
+    m = re.fullmatch(r"(CAM[FR]) (\d)", read_line(CAMERA_FILE))
+    return (m[1], int(m[2]) % len(CAMERA_COLORS)) if m else ("CAMF", 0)
+
+
+def log_tail(path, lines):
+    """檔案最後幾行，太長的行截短；讀不到就是空字串。"""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return "\n".join(x[:150] for x in f.read().splitlines()[-lines:])
+    except OSError:
+        return ""
+
+
+def camera_text():
+    if os.path.exists(CAMERA_LIVE):
+        return "正在傳到主電腦"
+    return "可傳到主電腦" if read_line(SHARE_FILE) == "on" else "預覽畫質"
+
+
+def camera_pipeline(Gst, source, size, on_frame):
+    """影像來源 → RGBA → on_frame(寬, 高, 資料)。on_frame 在 GStreamer 的執行緒裡執行。"""
+    pipeline = Gst.parse_launch(
+        "capsfilter name=size ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! "
+        "video/x-raw,format=RGBA ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false")
+    pipeline.get_by_name("size").set_property(
+        "caps", Gst.Caps.from_string(f"video/x-raw,width={size[0]},height={size[1]}"))
+    pipeline.add(source)
+    source.link(pipeline.get_by_name("size"))
+
+    def sample(sink):
+        s = sink.emit("pull-sample")
+        if s:
+            info, buf = s.get_caps().get_structure(0), s.get_buffer()
+            on_frame(info.get_value("width"), info.get_value("height"), buf.extract_dup(0, buf.get_size()))
+        return Gst.FlowReturn.OK
+    pipeline.get_by_name("sink").connect("new-sample", sample)
+    return pipeline
+
+
+def draw_frame(Graphene, snapshot, texture, width, height, mirror):
+    """把影像置中畫進 width x height，太大就等比縮小。mirror：左右相反，像照鏡子，只影響預覽。"""
+    w, h = texture.get_width(), texture.get_height()
+    k = min(1, width / w, height / h)
+    snapshot.save()
+    if mirror:
+        snapshot.translate(Graphene.Point().init(width, 0))
+        snapshot.scale(-1, 1)
+    snapshot.append_texture(texture, Graphene.Rect().init((width - w * k) / 2, (height - h * k) / 2, w * k, h * k))
+    snapshot.restore()
+
+
+def parse_wifi(text):
+    """解析 nmcli -t -f IN-USE,SIGNAL,FREQ,SECURITY,SSID 的輸出，同名網路只留訊號最強的。"""
+    best = {}
+    for line in text.splitlines():
+        parts = line.split(":", 4)
+        if len(parts) != 5 or not parts[4]:
+            continue
+        ssid = re.sub(r"\\(.)", r"\1", parts[4])
+        freq = int(re.sub(r"\D", "", parts[2]) or 0)
+        item = {
+            "ssid": ssid,
+            "active": parts[0] == "*",
+            "signal": int(parts[1] or 0),
+            "band": "6 GHz" if freq >= 5925 else "5 GHz" if freq >= 4900 else "2.4 GHz",
+            "secure": parts[3] not in ("", "--"),
+        }
+        old = best.get(ssid)
+        if old is None or (item["active"], item["signal"]) > (old["active"], old["signal"]):
+            best[ssid] = item
+    return sorted(best.values(), key=lambda i: (not i["active"], -i["signal"]))
+
+
+def valid_host(text):
+    return re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", text) is not None
+
+
+def read_line(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
+
+
+def write_line(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+
+
+def read_quality():
+    saved = read_line(QUALITY_FILE)
+    return saved if saved in [q[0] for q in QUALITY] else QUALITY[0][0]
+
+
+INSTALLED = "/etc/phosphor-installed"   # 有這個檔案：系統已經在內建硬碟上
+INSTALL_STATUS = "/run/surface-install/status"
+UPDATE_STATUS = "/run/surface-update/status"
+UPDATE_FILE = os.path.join(CONF, "update")   # 內容是 off 就不自動更新
+CAMERA_FIRMWARE = "/usr/lib/firmware/intel/ipu/ipu4p_fw.bin"
+
+
+def update_text(line, failed=""):
+    """更新狀態檔的一行 JSON，回傳 (狀態, 給使用者看的文字)。"""
+    try:
+        got = json.loads(line)
+        state, version = got["state"], got["version"]
+        done = f"（{got['progress']:.0%}）"
+    except (ValueError, KeyError, TypeError):
+        return "", f"版本 {failed} 無法正常啟動，已自動回到這一版。" if failed else ""
+    return state, {
+        "checking": "正在檢查更新…",
+        "current": "已經是最新版。",
+        "downloading": f"正在下載版本 {version}{done}",
+        "preparing": f"正在準備版本 {version}{done}",
+        "ready": f"版本 {version} 已準備好，重新開機後套用。",
+        "error": got.get("text") or "更新時發生錯誤。",
+    }.get(state, "")
+
+
+def install_target(text):
+    """surface-install info 的輸出，欄位不齊就回傳 None。"""
+    got = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    return got if all(got.get(k) for k in ("model", "gb", "content", "id")) else None
+
+
+def install_progress(line):
+    """狀態檔的一行「進度|說明」，回傳 (0 到 1 的進度或 None, 說明)。"""
+    done, _, text = line.partition("|")
+    return (min(100, int(done)) / 100 if done.isdigit() else None), text
+
+
+MDNS = ("224.0.0.251", 5353)
+NVSTREAM = "_nvstream._tcp.local"   # Apollo 廣播自己時用的服務名稱
+
+
+def dns_name(data, at):
+    """讀 DNS 封包裡的名稱，回傳 (小寫名稱, 下一個位置)。"""
+    parts, after = [], None
+    for _ in range(64):
+        n = data[at]
+        if n >= 0xC0:   # 指到前面出現過的名稱
+            after = after or at + 2
+            at = (n & 0x3F) << 8 | data[at + 1]
+        elif n:
+            parts.append(data[at + 1:at + 1 + n].decode("utf-8", "replace").lower())
+            at += 1 + n
+        else:
+            return ".".join(parts), after or at + 1
+    raise ValueError("名稱格式錯誤")
+
+
+def mdns_question(name, kind=1):
+    labels = b"".join(bytes([len(p)]) + p for p in name.encode().split(b"."))
+    return struct.pack(">6H", 0, 0, 1, 0, 0, 0) + labels + b"\0" + struct.pack(">HH", kind, 0x8001)
+
+
+def mdns_answers(data, name):
+    """回應裡屬於 name 的 IPv4 位址。"""
+    return [socket.inet_ntoa(data[at:at + 4]) for owner, kind, at, size in mdns_records(data)
+            if kind == 1 and size == 4 and owner == name.lower()]
+
+
+def mdns_records(data):
+    """封包裡的每一筆記錄：(名稱, 種類, 內容位置, 內容長度)。"""
+    questions, *counts = struct.unpack_from(">4H", data, 4)
+    at, found = 12, []
+    for _ in range(questions):
+        at = dns_name(data, at)[1] + 4
+    for _ in range(sum(counts)):
+        owner, at = dns_name(data, at)
+        kind, _, _, size = struct.unpack_from(">HHIH", data, at)
+        found.append((owner, kind, at + 10, size))
+        at += 10 + size
+    return found
+
+
+def mdns_lookup(name, timeout=1.0, address=MDNS):
+    """在區域網路廣播查詢名稱。Windows 電腦會回答自己的「電腦名稱.local」。"""
+    found, end = [], time.monotonic() + timeout
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+        try:
+            s.sendto(mdns_question(name), address)
+            while (left := end - time.monotonic()) > 0:
+                s.settimeout(left)
+                try:
+                    new = mdns_answers(s.recv(9000), name)
+                    if new and not found:   # 有多張網路卡時會分開回答，再等一下收齊
+                        end = min(end, time.monotonic() + 0.3)
+                    found += new
+                except (ValueError, IndexError, struct.error):
+                    pass   # 看不懂的封包就略過
+        except OSError:
+            pass
+    return list(dict.fromkeys(found))
+
+
+def find_hosts(timeout=2.5, address=MDNS, port=47989):
+    """搜尋區域網路裡正在執行 Apollo（或 Sunshine）的電腦。沒有網路時回傳 None。
+    結果是 [{"name": 顯示名稱, "address": 位址, "save": 要記住的名稱或位址}]。"""
+    machines, start = {}, time.monotonic()   # 來源位址 -> (電腦名稱, 位址清單)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+        sent = 0
+        while (now := time.monotonic() - start) < timeout:
+            if sent <= now:   # Wi-Fi 廣播可能會漏，所以每秒問一次
+                try:
+                    s.sendto(mdns_question(NVSTREAM, 12), address)
+                except OSError:
+                    return None
+                sent += 1
+            s.settimeout(max(.01, min(sent, timeout) - now))
+            try:
+                data, peer = s.recvfrom(9000)
+                records = mdns_records(data)
+                if not any(owner == NVSTREAM and kind == 12 for owner, kind, _, _ in records):
+                    continue
+                target = next((dns_name(data, at + 6)[0] for owner, kind, at, _ in records
+                               if kind == 33 and owner.endswith("." + NVSTREAM)), "")
+                machines[peer[0]] = (target, [peer[0]] + mdns_answers(data, target))
+            except (OSError, ValueError, IndexError, struct.error):
+                pass   # 逾時，或看不懂的封包
+    found = {}
+
+    def check(target, addresses):
+        for a in dict.fromkeys(addresses[:4]):
+            info = host_info(a, port)
+            if info:
+                name, key = info
+                # Moonlight 用名稱找電腦。名稱和網路上的一致才記名稱，位址改變時仍找得到
+                same = valid_host(name) and target == name.lower() + ".local"
+                found.setdefault(key, {"name": name, "address": a, "save": name if same else a})
+                return
+    jobs = [threading.Thread(target=check, args=m, daemon=True) for m in list(machines.values())[:16]]
+    for j in jobs:
+        j.start()
+    for j in jobs:
+        j.join(8)
+    return sorted(found.values(), key=lambda h: h["name"].lower())
+
+
+def host_info(address, port=47989):
+    """詢問 Apollo 的 (名稱, 識別碼)；不是 Apollo 就回傳 None。"""
+    c = http.client.HTTPConnection(address, port, timeout=1.5)
+    try:
+        c.request("GET", "/serverinfo")
+        text = c.getresponse().read(65536).decode("utf-8", "replace")
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        c.close()
+    name, key = (re.search(rf"<{t}>([^<]+)</{t}>", text) for t in ("hostname", "uniqueid"))
+    if not name or not key:
+        return None
+    return "".join(ch for ch in name[1] if ch.isprintable())[:40] or address, key[1]
+
+
+def host_addresses(host):
+    """主電腦的 IPv4 位址。家用路由器常常不認得電腦名稱，所以查不到時改用區域網路廣播。"""
+    try:
+        return list(dict.fromkeys(a[4][0] for a in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)))
+    except OSError:
+        name = host if host.lower().endswith(".local") else host + ".local"
+        return mdns_lookup(name) if name.count(".") == 1 else []
+
+
+last_address = {}   # 上次連得到的位址，先試它就不用每次都查詢
+
+
+def host_online(host, port=47989):
+    """Apollo 的服務有沒有回應。不用 ping，因為 Windows 會擋。"""
+    def reachable(address):
+        try:
+            socket.create_connection((address, port), timeout=1.5).close()
+            last_address[host] = address
+            return True
+        except OSError:
+            return False
+    known = last_address.pop(host, None)
+    if known and reachable(known):
+        return True
+    return any(reachable(a) for a in host_addresses(host)[:4] if a != known)
+
+
+def stream_state(path=None):
+    """從 Moonlight 的紀錄判斷：starting 還沒有畫面、ok 有畫面、lost 斷線。
+
+    斷線時 Moonlight 會停在錯誤視窗等人按，不會自己結束，所以要看紀錄。
+    """
+    try:
+        with open(path or LOG_FILE, encoding="utf-8", errors="replace") as f:
+            log = f.read()
+    except OSError:
+        return "starting"
+    if re.search(r"Connection terminated: -?[1-9]", log):
+        return "lost"
+    return "ok" if "Received first video packet" in log else "starting"
+
+
+class Auto:
+    """決定何時自動連線、熄屏和喚醒。只做判斷，不碰畫面，所以能直接測試。時間單位是秒。"""
+    BLANK_AFTER = 600   # 沒有串流也沒有操作多久後熄屏
+    START_LIMIT = 45    # 開始串流多久還沒有畫面就算失敗
+    TRIES = 3           # 連續失敗幾次後停止自動重試
+    RETRY = 10
+    MISSES = 3          # 連續幾次找不到才算離線，避免 Wi-Fi 偶爾漏一次就誤判
+
+    def __init__(self):
+        self.online = self.blank = self.hold = self.eager = False
+        self.mode = None
+        self.since = None   # 目前狀態從何時開始
+        self.misses = self.tries = self.next_try = 0
+
+    def step(self, now, online, idle, mode, enabled, free):
+        """mode：None、stream 或 gui。idle：沒有操作的秒數。free：畫面閒著，可以自動連線。
+
+        回傳 connect、blank、wake 或 None。
+        """
+        self.misses = 0 if online else self.misses + 1
+        if self.online and self.misses < self.MISSES:
+            online = True
+        if online and not self.online:   # 主電腦剛上線
+            self.hold, self.tries, self.next_try = False, 0, now
+        if self.since is None or (online, mode) != (self.online, self.mode):
+            self.since = now
+        self.online, self.mode = online, mode
+
+        if mode == "stream":
+            return None
+        if self.blank and idle < 5:
+            self.blank, self.hold, self.eager, self.tries = False, False, online, 0
+            return "wake"
+        quiet = min(now - self.since, idle) >= self.BLANK_AFTER
+        if mode is None and online and enabled and not self.hold \
+                and self.tries < self.TRIES and now >= self.next_try and (free or self.blank or self.eager):
+            self.tries += 1
+            self.blank = self.eager = False
+            return "connect"
+        # Moonlight 開著而主電腦在線時可能正在串流，不要熄屏
+        if quiet and not self.blank and not (mode == "gui" and online):
+            self.blank = True
+            return "blank"
+        return None
+
+    def started(self):
+        """使用者自己按了連線。"""
+        self.hold, self.tries = False, 0
+
+    def ended(self, now, lasted, retry):
+        """連線結束。retry：意外中斷，要自動重試；否則等主電腦重新上線或熄屏後再碰一下。"""
+        if lasted >= 60:
+            self.tries = 0
+        self.next_try = now + self.RETRY
+        self.hold = not retry
+
+
+def wifi_text(nets):
+    now = next((n for n in nets if n["active"]), None)
+    return f"{now['ssid']}　{now['band']}　{now['signal']}%" if now else "未連線"
+
+
+def battery_text(base="/sys/class/power_supply"):
+    for path in sorted(glob.glob(os.path.join(base, "BAT*"))):
+        level = read_line(os.path.join(path, "capacity"))
+        if level:
+            charging = read_line(os.path.join(path, "status")) == "Charging"
+            return f"電量 {level}%" + ("　充電中" if charging else "")
+    return "關機、重新開機"
+
+
+def run(args, stdin=None, timeout=60):
+    """執行指令，回傳 (是否成功, 輸出)。"""
+    try:
+        p = subprocess.run(args, input=stdin, capture_output=True, text=True, timeout=timeout)
+        return p.returncode == 0, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+
+
+KEYS = {
+    "abc": ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm.-"],
+    "ABC": ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM.-"],
+    "#+=": ["!@#$%^&*()", "_+=[]{}\\|/", ";:'\"<>?,`", "~.-"],
+}
+
+CSS = """
+window { background: #101418; color: #e8ecf0; font-size: 34px; }
+button { min-height: 96px; padding: 0 36px; border-radius: 20px; font-size: 34px;
+         background: #232a32; color: #e8ecf0; border: none; box-shadow: none; }
+button:active { background: #34404c; }
+button.main { background: #2f6fde; }
+button.danger { background: #8c2f39; }
+button.key { min-width: 120px; padding: 0; }
+.date, .dim { color: #9aa7b4; }
+.title { font-size: 52px; }
+entry { min-height: 96px; font-size: 40px; border-radius: 16px; padding: 0 28px;
+        background: #161c22; color: #e8ecf0; caret-color: #e8ecf0; border: 2px solid #3d4a57; }
+.panel { background: #181e25; border-radius: 40px; padding: 56px; }
+.panel .title { font-size: 56px; }
+.state { font-size: 38px; color: #9aa7b4; }
+button.auto { min-height: 76px; padding: 0 28px; border-radius: 38px; font-size: 32px; color: #9aa7b4; }
+button.auto:checked { background: #1c2c47; color: #e8ecf0; }
+.dot { font-size: 34px; color: #6b7885; }
+.dot.on { color: #4cc38a; }
+button.option { min-height: 132px; padding: 0 40px; border-radius: 24px; font-size: 42px;
+                background: #232a32; border: 4px solid #232a32; }
+.warn { color: #ff9b8f; font-size: 40px; }
+button.danger:disabled { background: #2a2226; color: #6b7885; }
+progressbar trough { min-height: 24px; border-radius: 12px; background: #232a32; border: none; }
+progressbar progress { min-height: 24px; border-radius: 12px; background: #2f6fde; border: none; }
+button.option:checked, button.found { background: #1c2c47; border-color: #2f6fde; }
+.option .note { font-size: 34px; color: #9aa7b4; }
+button.go { min-height: 172px; border-radius: 28px; font-size: 56px; font-weight: 500; }
+button.tile { min-height: 172px; padding: 0 40px; border-radius: 28px; background: #181e25; }
+button.tile:active { background: #2a333d; }
+.tile .name { font-size: 42px; }
+.tile .note { font-size: 32px; color: #9aa7b4; }
+.shade { background: rgba(0, 0, 0, 0.6); }
+.popup { background: #1d242c; border-radius: 40px; padding: 56px; }
+button.choice { min-height: 148px; border-radius: 28px; font-size: 46px; }
+button.choice:not(.danger) { background: #303a45; }
+textview, textview text { background: #161c22; color: #e8ecf0; font-size: 30px; }
+"""
+
+
+def main():
+    # 畫面幾乎靜止，用 CPU 繪圖就夠，不必載入整套 GPU 繪圖
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    os.environ.setdefault("GTK_A11Y", "none")
+    # libcamera 0.8 的 GPU 模式縮放時有粉紅細線，白平衡也只看畫面一角，所以用 CPU
+    os.environ.setdefault("LIBCAMERA_SOFTISP_MODE", "cpu")
+    os.makedirs(os.path.dirname(LIBCAMERA_LOG), exist_ok=True)
+    os.environ.setdefault("LIBCAMERA_LOG_FILE", LIBCAMERA_LOG)
+    import gi
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango
+
+    class CameraView(Gtk.Widget):
+        texture, mirror = None, False
+
+        def set_frame(self, texture, mirror):
+            self.texture, self.mirror = texture, mirror
+            self.queue_draw()
+
+        def do_snapshot(self, snapshot):
+            if self.texture:
+                draw_frame(Graphene, snapshot, self.texture, self.get_width(), self.get_height(), self.mirror)
+
+    def box(vertical=True, gap=24, **kw):
+        o = Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL
+        return Gtk.Box(orientation=o, spacing=gap, **kw)
+
+    def label(text, *css, **kw):
+        w = Gtk.Label(label=text, **kw)
+        for c in css:
+            w.add_css_class(c)
+        return w
+
+    def button(text, action, *css):
+        # 不搶焦點，按虛擬鍵盤時輸入框才不會跳掉
+        b = Gtk.Button(label=text, focus_on_click=False)
+        for c in css:
+            b.add_css_class(c)
+        b.connect("clicked", lambda *_: action())
+        return b
+
+    LOGO = "/usr/local/share/surface/logo.png"  # 由 tools/make-splash.py 產生
+    EDGE = 64  # 主畫面左側預留的空間，讓大字能往左移，抵銷字型本身的留白
+
+    def set_ink_text(w, text, px):
+        """設定文字，並讓筆畫（不是字框）的左緣對齊。字級用屬性設定，這樣不必等樣式載入就能量。"""
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_size_new_absolute(px * Pango.SCALE))
+        w.set_attributes(attrs)
+        w.set_label(text)
+        ink, _ = w.get_layout().get_pixel_extents()
+        w.set_margin_start(max(0, EDGE - ink.x))
+
+    class App(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="tw.surface.display", flags=Gio.ApplicationFlags.FLAGS_NONE)
+            self.live = None  # 主畫面上會更新的文字；不在主畫面時是 None
+            self.busy = 0     # 正在執行的連線數；串流時不檢查狀態
+            self.kind = None  # 最近一次連線的種類：stream、open、pair
+            self.lost = False  # 這次連線是意外中斷，由程式收掉的
+            self.started_at = 0
+            self.auto = Auto()
+            self.beat = 0
+            self.popup = False
+            self.installing = False  # 安裝中不熄屏、不連線、不能返回
+            self.idle_since = None
+            self.probing = False
+            self.camera = None  # 鏡頭頁開著時的狀態
+
+        def do_activate(self):
+            css = Gtk.CssProvider()
+            css.load_from_data(CSS, -1)
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.win = Gtk.ApplicationWindow(application=self, title="Phosphor")
+            self.win.fullscreen()
+            self.home()
+            self.win.present()
+            if read_line(SHARE_FILE) == "on":
+                self.background(lambda: run(["systemctl", "--user", "start", "surface-camera-share.service"]), lambda _: None)
+            GLib.timeout_add_seconds(1, self.tick)
+            GLib.timeout_add_seconds(15, self.poll)
+            # 電源鍵在子頁面時回到第一頁（surface-session back 送來的）
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: (self.installing or self.home(), True)[1])
+
+        def background(self, work, done):
+            """在背景執行 work，再回到畫面執行緒呼叫 done(結果)。"""
+            def go():
+                result = work()
+                GLib.idle_add(lambda: (done(result), False)[1])
+            threading.Thread(target=go, daemon=True).start()
+
+        def page(self, title, *content, back=None):
+            self.live = None
+            self.stop_camera()
+            p = box(margin_top=60, margin_bottom=60, margin_start=80, margin_end=80)
+            head = box(False)
+            head.append(button("返回", back or self.home))
+            head.append(label(title, "title"))
+            p.append(head)
+            for c in content:
+                p.append(c)
+            self.win.set_child(p)
+
+        def mode(self):
+            if not self.busy:
+                return None
+            return "stream" if self.kind == "pair" or os.path.exists(CLI_FILE) else "gui"
+
+        def idle(self):
+            """多久沒有操作。用單調時鐘，開機後校時不會影響。"""
+            if not os.path.exists(IDLE_FILE):
+                self.idle_since = None
+                return 0
+            if self.idle_since is None:
+                self.idle_since = time.monotonic()
+            return time.monotonic() - self.idle_since + 5
+
+        def watch(self):
+            """每 5 秒看一次主電腦和串流，決定要連線、熄屏還是收掉斷掉的串流。"""
+            mode = self.mode()
+            if mode == "stream":
+                self.decide(True)
+                state = stream_state()
+                late = state == "starting" and time.monotonic() - self.started_at > Auto.START_LIMIT
+                if self.kind == "stream" and not self.lost and (state == "lost" or late):
+                    self.lost = True
+                    self.background(lambda: run(["surface-session", "stop"]), lambda _: None)
+            elif not self.probing:
+                self.probing = True
+                host = read_line(HOST_FILE)
+
+                def done(online):
+                    self.probing = False
+                    self.decide(online)
+                self.background(lambda: bool(host) and host_online(host), done)
+
+        def decide(self, online):
+            if self.installing:
+                return
+            idle = self.idle()
+            free = not self.camera and idle >= (5 if self.live and not self.popup else 60)  # 在其他頁面或彈窗操作時不要打斷
+            action = self.auto.step(time.monotonic(), online, idle, self.mode(),
+                                    read_line(AUTO_FILE) != "off", free)
+            if action == "blank":
+                if self.busy:
+                    self.lost = True
+                    self.background(lambda: run(["surface-session", "stop"]), lambda _: None)
+                self.live = None
+                self.stop_camera()
+                self.win.set_child(box())  # 全黑而且沒有按鈕，喚醒時不會誤觸
+                self.background(lambda: run(["surface-brightness", "off"]), lambda _: None)
+            elif action:
+                self.background(lambda: run(["surface-brightness", "on"]), lambda _: None)
+                if not self.live:
+                    self.home()
+                if action == "connect":
+                    self.session("stream", read_quality(), auto=True)
+                else:
+                    self.decide(online)  # 喚醒後主電腦在線就直接連線
+            self.show_host()
+
+        def show_host(self):
+            if self.live and "dot" in self.live and self.auto.since is not None:
+                on = self.auto.online
+                (self.live["dot"].add_css_class if on else self.live["dot"].remove_css_class)("on")
+                self.live["state"].set_label("已就緒" if on else "找不到主電腦")
+
+        def tick(self):
+            self.beat += 1
+            if self.installing:
+                return True
+            idle = self.idle()
+            if self.auto.blank and idle < 5:
+                self.decide(self.auto.online)
+            elif self.beat % 5 == 0:
+                self.watch()
+            self.show_clock()
+            return True
+
+        def show_clock(self):
+            if self.live:
+                now = time.strftime("%H:%M")
+                if self.live["clock"].get_label() != now:  # 沒變就不重畫
+                    t = time.localtime()
+                    set_ink_text(self.live["clock"], now, 420)
+                    set_ink_text(self.live["date"],
+                                 f"{t.tm_mon} 月 {t.tm_mday} 日　星期{'一二三四五六日'[t.tm_wday]}", 56)
+
+        def poll(self):
+            """在背景更新 Wi-Fi 和電池狀態。"""
+            live = self.live
+            if live and not self.busy:
+                def work():
+                    ok, out = run(["nmcli", "-t", "-f", "IN-USE,SIGNAL,FREQ,SECURITY,SSID",
+                                   "device", "wifi", "list", "--rescan", "no"], timeout=10)
+                    return (wifi_text(parse_wifi(out)) if ok else "無法讀取",
+                            battery_text())
+
+                def done(result):
+                    if self.live is not live:  # 已經離開這一頁
+                        return
+                    wifi, battery = result
+                    live["wifi"].set_label(wifi)
+                    live["power"].set_label(battery)
+                    live["camera"].set_label(camera_text())
+                    if update_text(read_line(UPDATE_STATUS))[0] == "ready":
+                        live["check"].set_label("更新已準備好")
+                self.background(work, done)
+            return True
+
+        # 主畫面：左邊時鐘，右邊連線，下面是其他功能和目前狀態
+        def home(self):
+            self.stop_camera()
+            live = {"clock": label("", "clock", xalign=0), "date": label("", "date", xalign=0),
+                    "message": label("", "state", wrap=True, xalign=0, max_width_chars=30)}
+            page = box(gap=72, margin_top=96, margin_bottom=96, margin_start=112 - EDGE, margin_end=112)
+            page.add_css_class("home")
+
+            clock = box(gap=0, valign=Gtk.Align.CENTER)
+            clock.append(live["clock"])
+            clock.append(live["date"])
+            left = Gtk.Overlay(child=clock, hexpand=True)  # logo 疊在左上角，時鐘維持在中間
+            logo = Gtk.Picture.new_for_filename(LOGO)
+            logo.set_can_shrink(False)
+            logo.set_can_target(False)
+            for w, v in ((logo.set_halign, Gtk.Align.START), (logo.set_valign, Gtk.Align.START), (logo.set_margin_start, EDGE)):
+                w(v)
+            left.add_overlay(logo)
+            panel, primary = self.connect_panel(live)
+            middle = box(False, gap=96, vexpand=True)
+            middle.append(left)
+            middle.append(panel)
+            page.append(middle)
+
+            tiles = box(False, gap=28, homogeneous=True, margin_start=EDGE)
+            for key, name, note, action in (
+                    ("wifi", "Wi-Fi", "正在確認…", self.wifi_page),
+                    ("host", "主電腦", read_line(HOST_FILE) or "還沒設定", self.host_page),
+                    ("moonlight", "Moonlight", "選擇程式和設定", lambda: self.session("open")),
+                    ("camera", "鏡頭", camera_text(), self.camera_page),
+                    ("check", "系統檢查", "解碼、觸控、資源", self.check_page),
+                    ("power", "電源", "關機、重新開機", self.power_popup)):
+                b = button("", action, "tile")
+                inner = box(gap=8, valign=Gtk.Align.CENTER)
+                inner.append(label(name, "name", xalign=0))
+                live[key] = label(note, "note", xalign=0, ellipsize=Pango.EllipsizeMode.END)
+                inner.append(live[key])
+                b.set_child(inner)
+                tiles.append(b)
+            page.append(tiles)
+
+            self.live = live
+            self.popup = False
+            self.win.set_child(Gtk.Overlay(child=page))  # 彈窗會疊在上面
+            self.win.set_focus(primary)
+            self.show_clock()
+            self.show_host()
+            self.poll()
+
+        def connect_panel(self, live):
+            panel = box(gap=28, valign=Gtk.Align.CENTER)
+            panel.add_css_class("panel")
+            panel.set_size_request(1080, -1)
+            if not read_line(HOST_FILE):
+                panel.append(label("選擇主電腦", "title", xalign=0))
+                primary = button("手動輸入", self.host_input, "main", "go")
+                panel.append(self.finder(3, lambda: primary.remove_css_class("main")))
+            else:
+                panel.append(label("延伸螢幕", "title", xalign=0))
+                row = box(False, gap=16)
+                live["dot"] = label("●", "dot")
+                live["state"] = label("正在確認主電腦…", "state", xalign=0, hexpand=True)
+                row.append(live["dot"])
+                row.append(live["state"])
+                auto = Gtk.ToggleButton(label="自動連線", focus_on_click=False, valign=Gtk.Align.CENTER,
+                                        active=read_line(AUTO_FILE) != "off")
+                auto.add_css_class("auto")
+                auto.connect("toggled", lambda w: write_line(AUTO_FILE, "on" if w.get_active() else "off"))
+                row.append(auto)
+                panel.append(row)
+                chosen, group = read_quality(), None
+                for key, name, note in QUALITY:
+                    b = Gtk.ToggleButton(focus_on_click=False, active=key == chosen)
+                    b.add_css_class("option")
+                    if group:
+                        b.set_group(group)
+                    group = group or b
+                    line = box(False)
+                    line.append(label(name, xalign=0, hexpand=True))
+                    line.append(label(note, "note"))
+                    b.set_child(line)
+                    b.connect("toggled", lambda w, k=key: w.get_active() and write_line(QUALITY_FILE, k))
+                    panel.append(b)
+                primary = button("連線", lambda: self.session("stream", read_quality()), "main", "go")
+            panel.append(primary)
+            panel.append(live["message"])
+            live["message"].set_label("短按電源鍵可返回上一層")
+            return panel, primary
+
+        def session(self, *args, auto=False):
+            if not auto:
+                self.auto.started()
+            self.kind, self.lost, self.started_at = args[0], False, time.monotonic()
+            try:
+                os.remove(MANUAL_FILE)
+            except OSError:
+                pass
+            self.live["message"].set_label("正在啟動…")
+            self.busy += 1
+
+            def done(result):
+                ok, out = result
+                self.busy -= 1
+                if self.busy:  # 換畫質時，新的連線已經接手
+                    return
+                manual = os.path.exists(MANUAL_FILE)
+                # 配對成功後接著自動連線；其他情況只有意外中斷才重試
+                retry = ok if self.kind == "pair" else not manual and (
+                    self.lost or not ok or (self.kind == "stream" and stream_state() == "lost"))
+                self.auto.ended(time.monotonic(), time.monotonic() - self.started_at, retry)
+                if self.live:
+                    if self.kind == "pair" and not ok:
+                        text = f"配對沒有完成。{out[-120:]}"
+                    elif self.kind == "stream" and retry:
+                        text = "連線中斷，主電腦可用時會自動重試。" if self.auto.tries < Auto.TRIES \
+                            else "連不上，請確認主電腦後按「連線」。"
+                    else:
+                        text = "短按電源鍵可返回上一層"
+                    self.live["message"].set_label(text)
+                self.poll()
+            self.background(lambda: run(["surface-session", *args], timeout=None), done)
+
+        # Wi-Fi
+        def wifi_page(self):
+            listing = box(gap=16)
+            scroll = Gtk.ScrolledWindow(vexpand=True, child=listing)
+            note = label("正在搜尋…", "dim", wrap=True, xalign=0)
+            self.page("Wi-Fi", note, scroll)
+
+            def done(result):
+                ok, out = result
+                nets = parse_wifi(out) if ok else []
+                note.set_label("" if nets else out or "找不到 Wi-Fi")
+                for n in nets:
+                    text = f"{n['ssid']}　{n['band']}　{n['signal']}%" + ("　已連線" if n["active"] else "")
+                    listing.append(button(text, lambda n=n: self.wifi_join(n), *(["main"] if n["active"] else [])))
+            self.background(lambda: run(["nmcli", "-t", "-f", "IN-USE,SIGNAL,FREQ,SECURITY,SSID",
+                                         "device", "wifi", "list", "--rescan", "yes"]), done)
+
+        def wifi_join(self, net):
+            if net["active"]:
+                return
+            ssid = net["ssid"]
+
+            def connect(password=None):
+                self.page("Wi-Fi", label(f"正在連線到 {ssid}…"), back=self.wifi_page)
+
+                def work():
+                    if password is None:
+                        return run(["nmcli", "connection", "up", "id", ssid]) if net["secure"] \
+                            else run(["nmcli", "device", "wifi", "connect", ssid])
+                    # 密碼從標準輸入傳入，不會出現在程序清單
+                    return run(["nmcli", "--ask", "device", "wifi", "connect", ssid], stdin=password + "\n")
+
+                def done(result):
+                    ok, out = result
+                    if ok:
+                        self.home()
+                    elif password is None and net["secure"]:
+                        ask()
+                    else:
+                        ask("連線失敗，請檢查密碼。")
+                self.background(work, done)
+
+            def ask(note=""):
+                self.input_page(f"{ssid} 的密碼", note, "", connect, lambda t: len(t) >= 8, self.wifi_page)
+            connect()
+
+        # 主電腦
+        def host_page(self):
+            again = button("重新搜尋", self.host_page, "main")
+            row = box(False)
+            row.append(again)
+            row.append(button("手動輸入", self.host_input))
+            row.append(label("選好後會開始配對，請在主電腦的 Apollo 輸入畫面上的 PIN。已配對過會直接結束。",
+                             "dim", wrap=True, xalign=0, hexpand=True))
+            self.page("主電腦", row, self.finder(6), back=self.home)
+            again.grab_focus()
+
+        def finder(self, limit, found=lambda: None):
+            """自動搜尋主電腦並列成按鈕。沒找到就一直找，直到離開這個畫面。"""
+            area, rows = box(gap=28), box(gap=20)
+            state = label("正在搜尋主電腦…", "state", wrap=True, xalign=0, max_width_chars=30)
+            area.append(state)
+            area.append(rows)
+
+            def search():
+                self.background(find_hosts, done)
+
+            def retry():
+                if area.get_root():   # 換頁後就不在視窗裡了
+                    search()
+                return False
+
+            def done(hosts):
+                if not area.get_root():
+                    return
+                if not hosts:
+                    state.set_label("還沒連上網路，請先設定 Wi-Fi。" if hosts is None else
+                                    "還沒找到，會繼續搜尋。請確認主電腦已開機、Apollo 正在執行，而且兩台連在同一個網路。")
+                    GLib.timeout_add_seconds(3, retry)
+                    return
+                state.set_label("找到了，點一下就開始配對。")
+                for h in hosts[:limit]:
+                    b = button("", lambda h=h: self.choose_host(h["save"], h["address"]), "option", "found")
+                    line = box(False)
+                    line.append(label(h["name"], xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+                    using = read_line(HOST_FILE).lower() in (h["save"].lower(), h["address"])
+                    line.append(label(h["address"] + ("　目前使用" if using else ""), "note"))
+                    b.set_child(line)
+                    rows.append(b)
+                if not self.popup:
+                    rows.get_first_child().grab_focus()
+                found()
+            search()
+            return area
+
+        def choose_host(self, host, *address):
+            write_line(HOST_FILE, host)
+            self.home()
+            self.session("pair", *address)   # 剛找到的位址一定連得到，配對時直接用它
+
+        def host_input(self):
+            self.input_page("主電腦的 IP 位址或名稱",
+                            "按確定後會開始配對，請在主電腦的 Apollo 輸入畫面上的 PIN。已配對過會直接結束。",
+                            read_line(HOST_FILE), self.choose_host, valid_host, self.home)
+
+        def input_page(self, title, note, text, accept, check, back):
+            entry = Gtk.Entry(text=text, hexpand=True)
+            entry.set_position(-1)
+
+            def ok():
+                if check(entry.get_text()):
+                    accept(entry.get_text())
+                else:
+                    msg.set_label("輸入的內容不正確。")
+
+            msg = label(note, "dim", wrap=True, xalign=0)
+            row = box(False)
+            row.append(entry)
+            row.append(button("確定", ok, "main"))
+            pad = box(gap=14, valign=Gtk.Align.END, vexpand=True)
+
+            def add(ch):
+                pos = entry.get_position()
+                entry.get_buffer().insert_text(pos, ch, -1)
+                entry.set_position(pos + 1)
+
+            def erase():
+                pos = entry.get_position()
+                if pos > 0:
+                    entry.get_buffer().delete_text(pos - 1, 1)
+
+            def layout(name):
+                while pad.get_first_child():
+                    pad.remove(pad.get_first_child())
+                for keys in KEYS[name]:
+                    line = box(False, gap=14, halign=Gtk.Align.CENTER)
+                    for ch in keys:
+                        line.append(button(ch, lambda ch=ch: add(ch), "key"))
+                    pad.append(line)
+                line = box(False, gap=14, halign=Gtk.Align.CENTER)
+                for other in KEYS:
+                    if other != name:
+                        line.append(button(other, lambda o=other: layout(o)))
+                line.append(button("空白鍵", lambda: add(" ")))
+                line.append(button("刪除", erase))
+                pad.append(line)
+
+            layout("abc")
+            self.page(title, msg, row, pad, back=back)
+            entry.grab_focus()
+            entry.set_position(-1)
+
+        # 檢查與電源
+        def check_page(self):
+            view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                                left_margin=30, top_margin=30, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            view.get_buffer().set_text("檢查中…")
+            parts = [Gtk.ScrolledWindow(vexpand=True, child=view)]
+            row = box(False)
+            version = "Phosphor 版本 " + (read_line("/etc/phosphor-version") or "?")
+            info = label(version, "state", xalign=0, hexpand=True, wrap=True)
+            row.append(info)
+            if os.path.exists(INSTALLED):
+                auto = Gtk.ToggleButton(label="自動更新", focus_on_click=False, valign=Gtk.Align.CENTER,
+                                        active=read_line(UPDATE_FILE) != "off")
+                auto.add_css_class("auto")
+                auto.connect("toggled", lambda w: write_line(UPDATE_FILE, "on" if w.get_active() else "off"))
+                row.append(auto)
+                start = lambda: self.background(
+                    lambda: run(["systemctl", "--no-ask-password", "start", "surface-update.service"], timeout=None), lambda _: None)
+                action = button("檢查更新", start)
+                restart = button("重新開機並更新", lambda: self.background(lambda: run(["systemctl", "reboot"]), lambda _: None), "main")
+                row.append(action)
+                row.append(restart)
+
+                def show():
+                    if not row.get_root():
+                        return False
+                    state, text = update_text(read_line(UPDATE_STATUS), read_line("/var/lib/surface/update-failed"))
+                    info.set_label(version + ("　" + text if text else ""))
+                    action.set_sensitive(state not in ("checking", "downloading", "preparing"))
+                    restart.set_visible(state == "ready")
+                    return True
+                restart.set_visible(False)
+                GLib.timeout_add_seconds(1, show)
+            else:
+                action = button("安裝到這台 Surface…", self.install_page)
+                row.append(action)
+            parts.append(row)
+            self.page("系統檢查", *parts)
+            action.grab_focus()
+            self.background(lambda: run(["surface-check"]), lambda r: view.get_buffer().set_text(r[1]))
+
+        # 安裝到內建硬碟。會清空硬碟，所以要勾選兩項、再到下一頁確認
+        def install_page(self):
+            state = label("正在檢查內建硬碟…", "state", wrap=True, xalign=0)
+            area = box(gap=36, margin_top=40)
+            area.append(state)
+            self.page("安裝到這台 Surface", area, back=self.check_page)
+
+            def done(result):
+                if not area.get_root():
+                    return
+                target = install_target(result[1]) if result[0] else None
+                if not target:
+                    state.set_label(result[1] or "無法檢查內建硬碟。")
+                    return
+                state.set_label(f"內建硬碟：{target['model']}　{target['gb']} GB\n目前內容：{target['content']}")
+                area.append(label("整個內建硬碟會被清空，包括 Windows 和裡面所有檔案，無法復原。", "warn", wrap=True, xalign=0))
+                area.append(label("這支隨身碟上的系統、Wi-Fi、配對和設定會照現在的樣子搬過去。隨身碟不會改動。\n"
+                                  "需要幾分鐘，請接上電源，過程中不要關機或拔掉隨身碟。", "state", wrap=True, xalign=0))
+                go = button("下一步", lambda: self.install_confirm(target), "choice", "danger")
+                go.set_sensitive(False)
+                checks = []
+                for text in ("Surface 上要保留的檔案都已經備份",
+                             "已做好 Windows 復原隨身碟，或確定不再需要 Windows"):
+                    b = Gtk.ToggleButton(focus_on_click=False)
+                    b.add_css_class("option")
+                    line = box(False)
+                    line.append(label(text, xalign=0, hexpand=True))
+                    mark = label("按一下確認", "note")
+                    line.append(mark)
+                    b.set_child(line)
+
+                    def toggled(w, mark=mark):
+                        mark.set_label("✓ 已確認" if w.get_active() else "按一下確認")
+                        go.set_sensitive(all(c.get_active() for c in checks))
+                    b.connect("toggled", toggled)
+                    checks.append(b)
+                    area.append(b)
+                area.append(go)
+                checks[0].grab_focus()
+            self.background(lambda: run(["/usr/local/sbin/surface-install", "info"]), done)
+
+        def install_confirm(self, target):
+            cancel = button("取消", self.home, "choice")
+            row = box(False, gap=36, homogeneous=True, margin_top=60)
+            row.append(cancel)
+            row.append(button("清空並安裝", lambda: self.install(target), "choice", "danger"))
+            self.page("最後確認", label(f"要清空 {target['model']}（{target['gb']} GB，{target['content']}）並安裝 Phosphor 嗎？\n"
+                                    "按下後就無法復原。", "warn", wrap=True, xalign=0, margin_top=40),
+                      row, back=self.install_page)
+            cancel.grab_focus()
+
+        def install(self, target):
+            self.installing = True
+            self.live = None
+            self.stop_camera()
+            title = label("正在安裝 Phosphor", "title", xalign=0)
+            state = label("正在準備…", "state", wrap=True, xalign=0)
+            bar = Gtk.ProgressBar()
+            card = box(gap=48, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+            card.set_size_request(1500, -1)
+            for w in (title, bar, state, label("請不要關機、拔掉電源或隨身碟。", "dim", xalign=0)):
+                card.append(w)
+            self.win.set_child(card)
+
+            def work():
+                # 把確認過的硬碟識別碼交給安裝程式，和實際的不同就不會動手
+                write_line(os.path.join(os.environ["XDG_RUNTIME_DIR"], "surface-install"), target["id"])
+                return run(["systemctl", "--no-ask-password", "start", "surface-install.service"], timeout=None)
+
+            def watch():
+                if self.installing:
+                    part, text = install_progress(read_line(INSTALL_STATUS))
+                    if part is not None and part < 1:
+                        bar.set_fraction(part)
+                        state.set_label(f"{text}（{part:.0%}）")
+                return self.installing
+
+            def done(result):
+                part, text = install_progress(read_line(INSTALL_STATUS))
+                card.remove(card.get_last_child())
+                if result[0] and part == 1:
+                    title.set_label("安裝完成")
+                    bar.set_fraction(1)
+                    state.set_label("按「關機」，等螢幕全黑後拔掉隨身碟，再按電源鍵開機。之後就不需要隨身碟了，但請留著，以後更新或修復會用到。")
+                    last = button("關機", lambda: self.background(lambda: run(["systemctl", "poweroff"]), lambda _: None), "main", "go")
+                else:
+                    self.installing = False   # 成功時不放開，免得自動連線蓋掉說明
+                    title.set_label("沒有安裝成功")
+                    state.set_label(text if part is None and text else result[1][-300:] or "安裝程式沒有回應。")
+                    last = button("返回", self.home, "choice")
+                card.append(last)
+                last.grab_focus()
+            GLib.timeout_add_seconds(1, watch)
+            self.background(work, done)
+
+        # 鏡頭預覽：只有這一頁開著時才會拍攝，離開就停止。畫面只顯示，不儲存也不傳送
+        def camera_page(self):
+            picture = CameraView(vexpand=True, hexpand=True)
+            note = label("正在啟動鏡頭…第一次使用會先從 Microsoft 下載 31 MB 的韌體。" if not os.path.exists(CAMERA_FIRMWARE)
+                         else "正在啟動鏡頭…", "dim", wrap=True, xalign=0, selectable=False)
+            row = box(False)
+            row.append(button("換鏡頭", lambda: self.next_camera("index")))
+            row.append(button("換大小", lambda: self.next_camera("size")))
+            row.append(button("換色彩", lambda: self.next_camera("color")))
+            self.page("鏡頭預覽", note, picture, row)
+            cam = self.camera = {"picture": picture, "note": note, "names": [], "index": 0, "size": 0, "color": read_camera()[1],
+                                 "pipeline": None, "frames": 0, "since": 0, "pending": False, "tried": 0}
+
+            share = Gtk.ToggleButton(label="傳到主電腦", focus_on_click=False, active=read_line(SHARE_FILE) == "on")
+            share.add_css_class("auto")
+            share.connect("toggled", self.share_camera)
+            row.append(share)
+            if os.path.exists(CAMERA_LIVE):
+                note.set_label("主電腦正在使用鏡頭，所以不能預覽。先關掉主電腦上使用鏡頭的程式，或按「傳到主電腦」停止。")
+                return
+
+            def work():
+                ok, out = run(["systemctl", "--no-ask-password", "start", "surface-camera.service"], timeout=240)
+                if not ok:
+                    return f"驅動沒有載入。{out[-300:]}"
+                try:
+                    import gi
+                    gi.require_version("Gst", "1.0")
+                    from gi.repository import Gst
+                    Gst.init(None)
+                    names = camera_names(Gst)
+                except (ImportError, ValueError, GLib.Error) as e:
+                    return f"無法使用影像元件：{e}"
+                cam["gst"] = Gst
+                return names
+
+            def done(result):
+                if self.camera is not cam:
+                    return
+                if isinstance(result, list) and result:
+                    cam["names"] = result
+                    cam["index"] = next((i for i, n in enumerate(result) if read_camera()[0] in n), 0)
+                    self.start_camera()
+                    GLib.timeout_add(1000, self.watch_camera, cam)
+                else:
+                    self.camera_failed(result or "找不到鏡頭。")
+            self.background(work, done)
+
+        def share_camera(self, toggle):
+            on = toggle.get_active()
+            write_line(SHARE_FILE, "on" if on else "off")
+            self.background(lambda: run(["systemctl", "--user", "start" if on else "stop",
+                                         "surface-camera-share.service"]), lambda _: None)
+
+        def camera_failed(self, text):
+            text += "".join("\n\n" + part for part in (log_tail(LIBCAMERA_LOG, 8), log_tail(CAMERA_LOG, 16)) if part)
+            self.camera["note"].set_label(text)
+
+        def start_camera(self):
+            cam, Gst = self.camera, self.camera["gst"]
+            self.stop_pipeline(cam)
+            source = Gst.ElementFactory.make("libcamerasrc")
+            name = cam["names"][cam["index"]]
+            source.set_property("camera-name", name)
+            if source.find_property("saturation"):
+                source.set_property("saturation", CAMERA_COLORS[cam["color"]][1])
+            cam.update(frames=0, shown=0, since=time.monotonic(), pending=False, picked=time.monotonic())
+            run_id = cam["run"] = object()
+
+            def show(w, h, data):
+                if self.camera is cam and cam["run"] is run_id:
+                    cam["picture"].set_frame(Gdk.MemoryTexture.new(
+                        w, h, Gdk.MemoryFormat.R8G8B8A8, GLib.Bytes.new(data), w * 4), "CAMF" in name)
+                    cam["actual"] = (w, h)
+                cam["pending"] = False
+
+            def frame(w, h, data):
+                cam["frames"] += 1
+                if not cam["pending"]:  # 畫面還沒畫完就跳過這一張
+                    cam["pending"] = True
+                    GLib.idle_add(lambda: (show(w, h, data), False)[1])
+            cam["pipeline"] = camera_pipeline(Gst, source, CAMERA_SIZES[cam["size"]], frame)
+            cam["pipeline"].set_state(Gst.State.PLAYING)
+
+        def watch_camera(self, cam):
+            """每秒更新張數；出錯或 8 秒沒有畫面就換下一個大小，都試過才算失敗。"""
+            if self.camera is not cam:
+                return False
+            if not cam["pipeline"]:
+                return True
+            Gst, now = cam["gst"], time.monotonic()
+            message = cam["pipeline"].get_bus().pop_filtered(Gst.MessageType.ERROR)
+            if message or (not cam["frames"] and now - cam["picked"] > 8):
+                reason = message.parse_error()[0].message if message else "8 秒內沒有收到畫面"
+                cam["tried"] += 1
+                cam["reasons"] = cam.get("reasons", [])[-1:] + ["%d × %d：%s" % (*CAMERA_SIZES[cam["size"]], reason)]
+                if cam["tried"] < len(CAMERA_SIZES):
+                    cam["size"] = (cam["size"] + 1) % len(CAMERA_SIZES)
+                    self.start_camera()
+                else:
+                    self.stop_pipeline(cam)
+                    self.camera_failed("鏡頭沒有畫面\n" + "\n".join(cam["reasons"]))
+            elif cam["frames"]:
+                cam["tried"] = 0
+                rate = (cam["frames"] - cam["shown"]) / max(now - cam["since"], .1)
+                cam["shown"], cam["since"] = cam["frames"], now
+                name = cam["names"][cam["index"]]
+                side = "前鏡頭（鏡像預覽）" if "CAMF" in name else "後鏡頭" if "CAMR" in name else name
+                w, h = cam.get("actual", (0, 0))
+                cam["note"].set_label(f"{side}　{w} × {h}　每秒 {rate:.0f} 張　色彩：{CAMERA_COLORS[cam['color']][0]}")
+            return True
+
+        def next_camera(self, what):
+            cam = self.camera
+            if cam and cam["names"]:
+                choices = {"index": cam["names"], "size": CAMERA_SIZES, "color": CAMERA_COLORS}[what]
+                cam[what] = (cam[what] + 1) % len(choices)
+                cam["tried"] = 0
+                name = cam["names"][cam["index"]]
+                write_line(CAMERA_FILE, f"{'CAMR' if 'CAMR' in name else 'CAMF'} {cam['color']}")
+                cam["note"].set_label("正在切換…")
+                self.start_camera()
+
+        def stop_pipeline(self, cam):
+            if cam["pipeline"]:
+                cam["pipeline"].set_state(cam["gst"].State.NULL)
+                cam["pipeline"] = None
+
+        def stop_camera(self):
+            cam, self.camera = self.camera, None
+            if cam:
+                self.stop_pipeline(cam)
+
+        def power_popup(self):
+            """疊在主畫面上的彈窗。點旁邊、按取消或按電源鍵都會關閉。"""
+            home = self.win.get_child()
+            shade = box()
+            shade.add_css_class("shade")
+            card = box(gap=28, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            card.add_css_class("popup")
+            card.set_size_request(880, -1)
+
+            def close():
+                self.popup = False
+                home.remove_overlay(card)
+                home.remove_overlay(shade)
+
+            def leave(verb, text):
+                for b in buttons:
+                    b.set_sensitive(False)
+                title.set_label(text)
+                self.background(lambda: run(["systemctl", verb]), lambda r: None if r[0] else close())
+
+            title = label("電源", "title", xalign=0)
+            cancel = button("取消", close, "choice")
+            buttons = [button("關機", lambda: leave("poweroff", "正在關機…"), "choice", "danger"),
+                       button("重新開機", lambda: leave("reboot", "正在重新開機…"), "choice"), cancel]
+            for w in (title, *buttons):
+                card.append(w)
+            tap = Gtk.GestureClick()
+            tap.connect("released", lambda *_: close())
+            shade.add_controller(tap)
+            home.add_overlay(shade)
+            home.add_overlay(card)
+            self.popup = True
+            self.win.set_focus(cancel)
+
+    return App().run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

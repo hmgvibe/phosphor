@@ -1,0 +1,11 @@
+[Unit]
+Description=開機動畫把螢幕讓給 Sway（畫面留著，不會變黑）
+DefaultDependencies=no
+After=systemd-user-sessions.service plymouth-start.service
+Before=getty@tty1.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/bin/plymouth deactivate
+TimeoutStartSec=5

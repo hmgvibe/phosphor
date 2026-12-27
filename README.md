@@ -1,0 +1,94 @@
+# Phosphor（啟明）
+
+把 Surface Pro 7 變成 Windows 電腦專用的延伸觸控螢幕。Debian 13 + linux-surface 核心 + Sway + Moonlight，從隨身碟就能用，也可以安裝到內建硬碟並自動更新。主電腦要執行 [Apollo](https://github.com/ClassicOldSong/Apollo)。
+
+個人專案，只在一台 Surface Pro 7 上用過，不提供任何保證。安裝到內建硬碟會清空 Windows。
+
+系統在網路上的名稱是 `surface-display`。
+
+## 建置
+
+需要 Debian 或 Ubuntu（WSL2 也可以）、root 權限、約 15 GB 空間。腳本只產生映像檔，不碰實體磁碟。
+
+```bash
+sudo apt install mmdebstrap debian-archive-keyring curl gpg fdisk e2fsprogs dosfstools mtools uuid-runtime git zstd
+sudo ./build.sh
+```
+
+加上 `--ssh-key ~/.ssh/id_ed25519.pub` 可以用 SSH 除錯（只接受金鑰，只限區域網路）。不加就不安裝 SSH。
+
+結果在 `out/surface-display.img`。推送到 GitHub 也會自動建置，在虛擬機測過開機、安裝、更新和失敗退回後，才放到 Releases。
+
+## 寫入隨身碟
+
+用 [Rufus](https://rufus.ie) 選映像檔，並選「DD 映像」模式。**隨身碟的資料會全部清空**，先確認選對磁碟。
+
+## 第一次開機
+
+1. 先備份 Surface 的 BitLocker 金鑰。
+2. Surface 關機。按住**音量減**，再按一下電源鍵，看到標誌後放開，就會從 USB 開機。
+3. Secure Boot 要設成允許第三方：關機後按住**音量加**再按電源鍵進入韌體設定，把 Secure Boot 改為「Microsoft & 3rd party CA」。
+4. 如果 Secure Boot 已關閉，略過第 3 步和這一步。否則 surface 核心需要先匯入金鑰，否則會自動改用 Debian 核心，**這時觸控可能不能用**。匯入一次就好，需要接鍵盤：
+   - 開機選單平常不顯示。看到 Surface 標誌後連按 Esc，再選「Enroll linux-surface Secure Boot key」。
+   - 選 Enroll key from disk，再選 SURFBOOT 裡的 `surface.cer`，確認後重新開機。
+5. 進入主畫面後：設定 Wi-Fi，再設定主電腦並配對，然後按「系統檢查」。
+
+## 操作
+
+- **短按電源鍵**是返回鍵：串流 → Moonlight → 主畫面。快速連按兩下會直接關閉 Moonlight。
+- 聲音只從主電腦出，Surface 不出聲。
+- **音量鍵**調整 Surface 的螢幕亮度。
+- **自動連線**：主電腦上線就自動亮屏並連線，用上次選的畫質。主畫面的「自動連線」可以關掉。按電源鍵離開後不會自動連回去，直到主電腦重新上線、熄屏後再碰一下，或自己按「連線」。
+- **鏡頭**（實驗）：預覽前後鏡頭的畫質。驅動平常不載入，打開這一頁才啟用；預覽不儲存也不傳送。前鏡頭的預覽左右相反，像照鏡子。Intel 的韌體不能散布，所以映像裡沒有；第一次打開鏡頭時會從 Microsoft 的驅動包下載（31 MB）。
+- **鏡頭傳到主電腦**（實驗）：Surface 會變成標準的網路攝影機（ONVIF Profile S），Windows 11 不用裝軟體。
+  1. 在 Surface 的鏡頭頁開啟「傳到主電腦」，再離開鏡頭頁。
+  2. 主電腦到「设置 → 蓝牙和其他设备 → 摄像头」搜尋網路攝影機，加入 `surface-display`。只要做一次。
+  3. **加入後等約 30 秒再使用**。太快打開，Windows 第一次會等 20 秒後失敗，再開一次就好。
+  4. 找不到時，把主電腦的這個網路改成「专用」再搜尋。
+
+  主電腦打開攝影機才會拍攝，而且只接受設定好的那台；內容沒有加密，只在自己的區域網路使用。畫面是 1080p 或 720p、每秒 30 張。OBS 等軟體也能直接讀 `rtsp://surface-display.local:8554/camera`。
+- **選擇主電腦**：還沒設定時，主畫面會自動搜尋同一個網路裡執行 Apollo 的電腦，點一下就開始配對。之後要換主電腦，按主畫面下方的「主電腦」。搜尋不到時可以手動輸入位址。
+- **效能數字**：串流時左上角的幀率、延遲等數字預設不顯示。需要時到 Moonlight 的設定開啟「Show performance stats while streaming」，主畫面的「連線」也會套用。
+- **安裝到內建硬碟**：主畫面的「系統檢查」→「安裝到這台 Surface…」。會**清空整個內建硬碟**，包括 Windows，無法復原。
+  - 先備份檔案，並用另一支隨身碟做好 [Windows 復原磁碟](https://support.microsoft.com/surface-recovery-image)。
+  - 系統、Wi-Fi、配對和設定會照隨身碟目前的樣子搬過去，隨身碟不會改動。中途失敗可以用隨身碟開機重來。
+  - 只在從 USB 開機、接著電源、而且剛好有一個 NVMe 硬碟時才會執行。硬碟要和畫面上確認的是同一個。
+- **自動更新**（只限安裝在內建硬碟的系統）：開機 10 分鐘後和每 6 小時檢查一次 Releases，在背景下載並準備好，**重新開機後套用**。串流時不會下載，也不會自己重新開機。每次下載整個系統，約 600 MB。
+  - 內建硬碟有兩個系統區，更新寫進沒在用的那一區。新版的主畫面沒有正常執行，就自動回到原本的版本，並略過那一版。
+  - Wi-Fi、配對和設定會帶到新版；自己改過的其他系統檔案不會。
+  - 「系統檢查」頁可以手動檢查，或關掉「自動更新」。
+  - 下載走 HTTPS 並核對 SHA-256，信任的是這個 GitHub 倉庫。能推送到這個倉庫的人，就能更新所有自動更新的機器。自己 fork 的話，請改 `overlay/etc/phosphor-update` 的網址。
+- **開機動畫**：Plymouth 主題，由 `tools/make-splash.py` 產生，改設計後重新執行再提交。最後一張會留到 Sway 接手；15 秒沒接手就改顯示文字。要看完整開機訊息，在開機選單按 `e`，刪掉 `quiet splash` 並加上 `nosplash`。
+- **更新隨身碟時保留設定**：`tools/backup-settings.py` 從舊隨身碟取出 Wi-Fi、配對和畫質，`tools/add-settings.py` 放進新映像，第一次開機自動還原。這兩步都在自己的電腦上做，含設定的檔案不要上傳。
+- **熄屏**：沒有串流也沒有操作 10 分鐘就關背光，碰一下或按任何鍵恢復。Moonlight 開著而主電腦在線時不熄屏。
+- 三種畫質定義在 `overlay/usr/local/bin/surface-session`。
+
+## 安全設計
+
+- 從隨身碟開機時，內建硬碟（NVMe）一出現就設為唯讀，也不會自動掛載。只有使用者在畫面上確認「安裝到這台 Surface」時才會暫停。
+- 擴展分割區前，會確認開機磁碟是 USB，而且 UUID 相符。
+- 沒有密碼可以登入，防火牆預設擋掉連入。任何拿到隨身碟的人都能使用它，裡面也存有 Wi-Fi 密碼和配對資料，請保管好。
+
+## 檔案
+
+| 檔案 | 用途 |
+|---|---|
+| `build.sh` | 建置映像 |
+| `provision.sh` | 在新系統裡面執行的設定步驟 |
+| `config.env`、`packages.txt` | 版本、來源、套件清單 |
+| `overlay/` | 直接放進系統的檔案 |
+| `overlay/usr/local/bin/surface-ui` | 觸控主畫面 |
+| `overlay/usr/local/bin/surface-check` | 系統檢查 |
+| `overlay/usr/local/sbin/surface-install` | 安裝到內建硬碟 |
+| `overlay/usr/local/sbin/surface-slot`、`surface-update` | 兩個系統區與自動更新 |
+| `tests/` | `python tests/test_static.py` 可在 Windows 執行 |
+
+## 還沒做
+
+天氣、自動選路、熱點、直連、邊緣手勢、快捷鍵側欄。
+
+已知限制：shim 和 GRUB 不會跟著自動更新，要重新安裝才會換新。
+
+## 使用的專案
+
+Releases 裡的映像包含 Debian、linux-surface、[Moonlight](https://github.com/moonlight-stream/moonlight-qt)（GPL-3.0）和 [sp7-camera-dkms](https://github.com/RWS-HeNa93/sp7-camera-dkms)（GPL-2.0）。版本和來源固定在 `config.env`，修改寫在 `build.sh`。各元件依自己的授權條款。

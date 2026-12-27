@@ -1,0 +1,18 @@
+#!/bin/sh
+# 把系統分割區擴展到整支隨身碟。只處理目前開機用的 USB 磁碟，其他情況一律停手。
+set -eu
+part=$(findmnt -no SOURCE /)
+disk=$(lsblk -no PKNAME "$part" | head -1)
+num=$(cat "/sys/class/block/${part##*/}/partition")
+tran=$(lsblk -dno TRAN "/dev/$disk")
+uuid=$(lsblk -dno UUID "$part")
+if [ "$tran" != usb ] || [ "$uuid" != "$(cat /etc/surface-root-uuid)" ]; then
+  echo "開機磁碟 /dev/$disk（$tran）不是這支隨身碟，不調整分割區" >&2
+  exit 0
+fi
+sfdisk --relocate gpt-bak-std "/dev/$disk"
+echo ',+' | sfdisk --no-reread --no-tell-kernel -N "$num" "/dev/$disk"
+partx -u -n "$num" "/dev/$disk"
+resize2fs "$part"
+mkdir -p /var/lib/surface
+touch /var/lib/surface/root-grown

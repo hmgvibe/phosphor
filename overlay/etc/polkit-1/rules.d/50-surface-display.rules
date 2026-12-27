@@ -1,0 +1,14 @@
+// 觸控介面不能輸入管理員密碼，所以只開放這個使用者管理網路和關機。
+polkit.addRule(function (action, subject) {
+  if (subject.user !== "display") return polkit.Result.NOT_HANDLED;
+  if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0 ||
+      action.id === "org.freedesktop.login1.power-off" ||
+      action.id === "org.freedesktop.login1.reboot") {
+    return polkit.Result.YES;
+  }
+  if (action.id === "org.freedesktop.systemd1.manage-units" &&
+      ["surface-camera.service", "surface-install.service", "surface-update.service"].indexOf(action.lookup("unit")) >= 0 && action.lookup("verb") === "start") {
+    return polkit.Result.YES;
+  }
+  return polkit.Result.NOT_HANDLED;
+});

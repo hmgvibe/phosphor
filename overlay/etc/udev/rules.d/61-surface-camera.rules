@@ -1,0 +1,3 @@
+# libcamera 的軟體影像處理需要這兩個裝置
+KERNEL=="udmabuf", GROUP="video", MODE="0660"
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"

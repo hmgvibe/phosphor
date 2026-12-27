@@ -1,0 +1,8 @@
+[Unit]
+Description=檢查並準備系統更新（使用者按下按鈕）
+ConditionPathExists=/etc/phosphor-installed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/surface-update now
+PrivateMounts=yes

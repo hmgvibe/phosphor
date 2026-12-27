@@ -1,0 +1,10 @@
+[Unit]
+Description=在背景檢查並準備系統更新
+ConditionPathExists=/etc/phosphor-installed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/surface-update auto
+PrivateMounts=yes
+Nice=10
+IOSchedulingClass=idle

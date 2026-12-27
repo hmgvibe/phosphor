@@ -1,0 +1,815 @@
+#!/usr/bin/python3
+"""讓 Surface 的鏡頭變成標準的網路攝影機（ONVIF Profile S），Windows 11 不用裝軟體就能加入。
+
+設定好的主電腦連進來才會拍攝，離開就停止；其他裝置一律拒絕。由 surface-camera-share.service 執行。
+OBS 等軟體也能直接讀 rtsp://surface-display.local:8554/camera。
+
+  surface-camera-share                     提供服務
+  surface-camera-share --capture 寬 高 張數 Kbps   拍攝並把 H.264 寫到標準輸出（由服務自己呼叫）
+  surface-camera-share --params  寬 高 張數 Kbps   只編碼一張空白畫面，用來取得編碼參數
+"""
+import base64
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import random
+import shlex
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
+
+RTSP_PORT, HTTP_PORT, WSD = 8554, 8555, ("239.255.255.250", 3702)
+NAME = "surface-display.local"
+SIZES = [(1920, 1080), (1280, 720)]
+# 測試用：改用這個指令產生影像
+COMMAND = shlex.split(os.environ.get("SURFACE_CAMERA_COMMAND", "")) or [sys.executable, os.path.realpath(__file__)]
+
+
+def load_ui():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "surface-ui")
+    loader = importlib.machinery.SourceFileLoader("surface_ui", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("surface_ui", loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(mod)
+    return mod
+
+
+ui = load_ui()
+STATE_FILE = os.path.join(ui.CONF, "camera-onvif")   # Windows 加入後會記住識別碼和設定，所以要保留
+
+
+def log(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+# ---- 拍攝與編碼：獨立的程序，停止時整個結束，鏡頭一定會放開 ----
+
+def capture(w, h, fps, kbps, blank=False):
+    import gi
+    gi.require_version("Gst", "1.0")
+    gi.require_version("GstApp", "1.0")
+    from gi.repository import Gst, GstApp   # noqa: F401  GstApp 提供 try_pull_sample
+    Gst.init(None)
+    # 傳送變慢時，丟掉還沒編碼的畫面；已編碼的不能丟，否則會破圖
+    pipeline = Gst.parse_launch(
+        f"capsfilter name=size ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! videoscale ! "
+        f"video/x-raw,format=I420,width={w},height={h} ! "
+        f"x264enc tune=zerolatency speed-preset=superfast threads=1 sliced-threads=false bitrate={kbps} key-int-max={fps} ! "
+        "video/x-h264,profile=main,stream-format=byte-stream,alignment=au ! "
+        "appsink name=sink max-buffers=2 sync=false")
+    if blank or os.environ.get("SURFACE_CAMERA_TEST"):
+        src = Gst.ElementFactory.make("videotestsrc")
+        src.set_property("is-live", not blank)
+        caps = f"video/x-raw,width={w},height={h},framerate={fps}/1"
+    else:
+        subprocess.run(["systemctl", "--no-ask-password", "start", "surface-camera.service"], check=True, timeout=240)
+        side, color = ui.read_camera()
+        names = ui.camera_names(Gst)
+        if not names:
+            raise RuntimeError("找不到鏡頭")
+        src = Gst.ElementFactory.make("libcamerasrc")
+        src.set_property("camera-name", next((n for n in names if side in n), names[0]))
+        if src.find_property("saturation"):
+            src.set_property("saturation", ui.CAMERA_COLORS[color][1])
+        caps = "video/x-raw,width=1920,height=1080"   # 720p 也用 1080p 縮小：低解析度模式會爆閃
+    pipeline.get_by_name("size").set_property("caps", Gst.Caps.from_string(caps))
+    pipeline.add(src)
+    src.link(pipeline.get_by_name("size"))
+    sink, bus = pipeline.get_by_name("sink"), pipeline.get_bus()
+    pipeline.set_state(Gst.State.PLAYING)
+    last = time.monotonic()
+    out = sys.stdout.buffer
+    try:
+        while True:
+            sample = sink.try_pull_sample(Gst.SECOND // 2)
+            if sample:
+                last = time.monotonic()
+                buf = sample.get_buffer()
+                write_frame(out, buf.extract_dup(0, buf.get_size()), buf.pts * 9 // 100000)
+                if blank:
+                    return
+                continue
+            error = bus.pop_filtered(Gst.MessageType.ERROR)
+            if error or time.monotonic() - last > 10:
+                raise RuntimeError(error.parse_error()[0].message if error else "10 秒沒有畫面")
+    except BrokenPipeError:
+        pass
+    finally:
+        pipeline.set_state(Gst.State.NULL)
+
+
+def write_frame(out, data, pts):
+    """一張影像：時間（1/90000 秒）、長度、H.264。"""
+    out.write(struct.pack(">QI", pts, len(data)) + data)
+    out.flush()
+
+
+def read_frame(f):
+    head = f.read(12)
+    if len(head) < 12:
+        return None
+    pts, size = struct.unpack(">QI", head)
+    data = f.read(size)
+    return (data, pts) if len(data) == size else None
+
+
+def nals(data):
+    """把 Annex B 的 H.264 拆成一段一段（不含起始碼）。"""
+    out, at = [], data.find(b"\0\0\1")
+    while at >= 0:
+        end = data.find(b"\0\0\1", at + 3)
+        nal = data[at + 3:end if end >= 0 else None].rstrip(b"\0")
+        if nal:
+            out.append(nal)
+        at = end
+    return out
+
+
+# ---- 狀態：識別碼、影像設定、Windows 建立的設定檔 ----
+
+class State:
+    def __init__(self, path=None):
+        self.path = path or STATE_FILE
+        self.lock = threading.RLock()
+        self.data = {"id": str(uuid.uuid4()), "size": list(SIZES[0]), "fps": 30, "kbps": 6000, "profiles": {}}
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                self.data.update(json.load(f))
+        except (OSError, ValueError):
+            pass
+        self.save()
+        self.params = {}
+
+    def save(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path + ".new", "w", encoding="utf-8") as f:
+            json.dump(self.data, f)
+        os.replace(self.path + ".new", self.path)
+
+    def args(self):
+        d = self.data
+        return [str(v) for v in (*d["size"], d["fps"], d["kbps"])]
+
+    def parameter_sets(self):
+        """目前設定的 SPS 和 PPS。播放前就要告訴對方，但不需要為此打開鏡頭。"""
+        key = tuple(self.args())
+        with self.lock:
+            if key not in self.params:
+                p = subprocess.run([*COMMAND, "--params", *key], stdout=subprocess.PIPE, timeout=30, check=True)
+                size = struct.unpack_from(">QI", p.stdout)[1]
+                found = {n[0] & 31: n for n in nals(p.stdout[12:12 + size])}
+                self.params[key] = found[7], found[8]
+            return self.params[key]
+
+
+# ---- 只准主電腦 ----
+
+class Guard:
+    def __init__(self):
+        self.known, self.checked = set(), 0
+        self.lock = threading.Lock()
+
+    def allows(self, address):
+        with self.lock:
+            age = time.monotonic() - self.checked
+            if not self.checked or age > 300 or (address not in self.known and age > 5):
+                host = ui.read_line(ui.HOST_FILE)
+                self.known = set(ui.host_addresses(host)) if host else set()
+                self.checked = time.monotonic()
+            return address in self.known
+
+
+def my_address(peer):
+    """從哪個位址能連到對方。不會真的送出資料。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((peer, 9))
+        return s.getsockname()[0]
+
+
+# ---- RTSP / RTP ----
+
+class Session:
+    """一次播放。track 是 (UDP 的影像 socket, 控制 socket, 對方位址) 或 (連線, 鎖, 頻道)。"""
+    current, lock = None, threading.Lock()
+
+    def __init__(self, state, send, send_control):
+        self.state, self.send, self.send_control = state, send, send_control
+        self.seq, self.ssrc = random.getrandbits(16), random.getrandbits(32)
+        self.base, self.packets, self.octets = random.getrandbits(32), 0, 0
+        self.child = None
+        self.stopped = threading.Event()
+
+    def play(self):
+        with Session.lock:
+            if Session.current and Session.current is not self:
+                Session.current.stop()   # 新的連線優先，舊的可能已經斷了
+            Session.current = self
+            self.child = subprocess.Popen([*COMMAND, "--capture", *self.state.args()], stdout=subprocess.PIPE)
+            open(ui.CAMERA_LIVE, "w").close()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        log("開始拍攝")
+        report = 0
+        try:
+            while not self.stopped.is_set() and (got := read_frame(self.child.stdout)):
+                data, pts = got
+                stamp = (self.base + pts) & 0xFFFFFFFF
+                if time.monotonic() > report:
+                    report = time.monotonic() + 5
+                    self.sender_report(stamp)
+                self.frame(nals(data), stamp)
+        except OSError as e:
+            log(f"傳送中斷：{e}")
+        self.stop()
+
+    def frame(self, units, stamp):
+        units = [n for n in units if n[0] & 31 != 9]
+        for i, nal in enumerate(units):
+            last = i == len(units) - 1
+            if len(nal) <= 1400:
+                self.rtp(nal, stamp, last)
+                continue
+            head, kind = nal[0] & 0xE0 | 28, nal[0] & 31   # FU-A：太長就分段
+            for at in range(1, len(nal), 1398):
+                end = at + 1398 >= len(nal)
+                self.rtp(bytes([head, (at == 1) << 7 | end << 6 | kind]) + nal[at:at + 1398], stamp, last and end)
+
+    def rtp(self, payload, stamp, marker):
+        self.send(struct.pack(">BBHII", 0x80, marker << 7 | 96, self.seq, stamp, self.ssrc) + payload)
+        self.seq = (self.seq + 1) & 0xFFFF
+        self.packets += 1
+        self.octets += len(payload)
+
+    def sender_report(self, stamp):
+        now = time.time() + 2208988800
+        report = struct.pack(">BBHIIIIII", 0x80, 200, 6, self.ssrc, int(now), int(now % 1 * 2 ** 32), stamp,
+                             self.packets & 0xFFFFFFFF, self.octets & 0xFFFFFFFF)
+        name = NAME.encode()
+        item = bytes([1, len(name)]) + name + b"\0"
+        item += b"\0" * (-len(item) % 4)
+        self.send_control(report + struct.pack(">BBHI", 0x81, 202, 1 + len(item) // 4, self.ssrc) + item)
+
+    def stop(self):
+        if self.stopped.is_set():
+            return
+        self.stopped.set()
+        if self.child:
+            self.child.terminate()
+            try:
+                self.child.wait(5)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait()
+            log("停止拍攝")
+        if Session.current is self:
+            Session.current = None
+            if os.path.exists(ui.CAMERA_LIVE):
+                os.remove(ui.CAMERA_LIVE)
+
+
+def udp_pair():
+    """相鄰的兩個連接埠，偶數給影像、奇數給控制。"""
+    for _ in range(50):
+        port = random.randrange(20000, 60000, 2)
+        a, b = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+        try:
+            a.bind(("", port))
+            b.bind(("", port + 1))
+            a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+            return a, b, port
+        except OSError:
+            a.close()
+            b.close()
+    raise OSError("沒有可用的連接埠")
+
+
+class Rtsp(socketserver.StreamRequestHandler):
+    timeout = 90
+
+    def handle(self):
+        peer = self.client_address[0]
+        if not self.server.guard.allows(peer):
+            return log(f"拒絕 {peer}：不是設定的主電腦")
+        self.session, self.sockets, self.write_lock = None, [], threading.Lock()
+        self.id = f"{random.getrandbits(32):08x}"
+        try:
+            while self.request_one():
+                pass
+        except (OSError, ValueError) as e:
+            log(f"RTSP 結束：{e}")
+        finally:
+            if self.session:
+                self.session.stop()
+            for s in self.sockets:
+                s.close()
+
+    def request_one(self):
+        first = self.rfile.read(1)
+        if first == b"$":   # 對方經由同一條連線送來的控制資料，不需要處理
+            self.rfile.read(struct.unpack(">BH", self.rfile.read(3))[1])
+            return True
+        line = (first + self.rfile.readline(4096)).decode("latin-1").split()
+        if len(line) < 3:
+            return bool(first.strip())
+        headers = {}
+        while (h := self.rfile.readline(4096).decode("latin-1").strip()):
+            key, _, value = h.partition(":")
+            headers[key.lower()] = value.strip()
+        self.rfile.read(int(headers.get("content-length", 0)))
+        method, url = line[0], line[1]
+        log(f"RTSP {method} {headers.get('transport', '')}")
+        action = getattr(self, "do_" + method.lower(), None)
+        code, extra, body = action(url, headers) if action else ("501 Not Implemented", {}, b"")
+        reply = [f"RTSP/1.0 {code}", f"CSeq: {headers.get('cseq', '0')}", *(f"{k}: {v}" for k, v in extra.items())]
+        if body:
+            reply.append(f"Content-Length: {len(body)}")
+        with self.write_lock:
+            self.wfile.write("\r\n".join(reply + ["", ""]).encode() + body)
+        if method == "PLAY" and code.startswith("200"):
+            self.keep_alive()
+            self.session.play()   # 先回應，再開始送影像
+        return method != "TEARDOWN"
+
+    def keep_alive(self):
+        """播放中對方可能很久不說話，所以不設時限，改由系統定期確認對方還在（約 35 秒內發現斷線）。"""
+        self.connection.settimeout(None)
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for option, value in (("TCP_KEEPIDLE", 20), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, option):
+                self.connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, option), value)
+
+    def do_options(self, url, headers):
+        return "200 OK", {"Public": "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER, SET_PARAMETER"}, b""
+
+    def do_describe(self, url, headers):
+        sps, pps = self.server.state.parameter_sets()
+        sets = ",".join(base64.b64encode(x).decode() for x in (sps, pps))
+        d = self.server.state.data
+        sdp = ["v=0", f"o=- 1 1 IN IP4 {self.connection.getsockname()[0]}", "s=Surface", "c=IN IP4 0.0.0.0", "t=0 0",
+               "a=control:*", "a=range:npt=now-", "m=video 0 RTP/AVP 96", f"b=AS:{d['kbps']}", "a=rtpmap:96 H264/90000",
+               f"a=fmtp:96 packetization-mode=1;profile-level-id={sps[1:4].hex().upper()};sprop-parameter-sets={sets}",
+               f"a=framerate:{d['fps']}", "a=control:trackID=0", "a=recvonly", ""]
+        return "200 OK", {"Content-Base": url.rstrip("/") + "/", "Content-Type": "application/sdp"}, "\r\n".join(sdp).encode()
+
+    def do_setup(self, url, headers):
+        if self.session:
+            return "459 Aggregate Operation Not Allowed", {}, b""
+        for offer in headers.get("transport", "").split(","):
+            parts = [p.strip() for p in offer.split(";")]
+            options = dict(p.partition("=")[::2] for p in parts[1:])
+            if "multicast" in options:
+                continue
+            if parts[0] == "RTP/AVP/TCP":
+                a, b = (int(x) for x in (options.get("interleaved") or "0-1").split("-"))
+                self.session = Session(self.server.state, lambda d: self.interleave(a, d), lambda d: self.interleave(b, d))
+                answer = f"RTP/AVP/TCP;unicast;interleaved={a}-{b}"
+            elif parts[0] in ("RTP/AVP", "RTP/AVP/UDP") and "client_port" in options:
+                peer = self.client_address[0]
+                first = int(options["client_port"].split("-")[0])
+                media, control, port = udp_pair()
+                self.sockets += media, control
+                self.session = Session(self.server.state, lambda d: self.datagram(media, d, (peer, first)),
+                                       lambda d: self.datagram(control, d, (peer, first + 1)))
+                answer = f"RTP/AVP;unicast;client_port={first}-{first + 1};server_port={port}-{port + 1}"
+            else:
+                continue
+            answer += f";ssrc={self.session.ssrc:08X}"
+            return "200 OK", {"Transport": answer, "Session": f"{self.id};timeout=60"}, b""
+        return "461 Unsupported Transport", {}, b""
+
+    @staticmethod
+    def datagram(s, data, address):
+        try:
+            s.sendto(data, address)
+        except ConnectionResetError:
+            pass   # 對方的連接埠還沒開或剛關，靠 RTSP 連線判斷是否結束
+
+    def interleave(self, channel, data):
+        with self.write_lock:
+            self.connection.sendall(struct.pack(">BBH", 0x24, channel, len(data)) + data)
+
+    def do_play(self, url, headers):
+        if not self.session or self.session.child:
+            return "455 Method Not Valid in This State", {}, b""
+        s = self.session
+        return "200 OK", {"Session": self.id, "Range": "npt=now-",
+                          "RTP-Info": f"url={url.rstrip('/')}/trackID=0;seq={s.seq}"}, b""
+
+    def do_get_parameter(self, url, headers):
+        return "200 OK", {"Session": self.id}, b""
+
+    do_set_parameter = do_teardown = do_get_parameter
+
+
+# ---- ONVIF ----
+
+NS = {"s": "http://www.w3.org/2003/05/soap-envelope", "tds": "http://www.onvif.org/ver10/device/wsdl",
+      "trt": "http://www.onvif.org/ver10/media/wsdl", "tt": "http://www.onvif.org/ver10/schema",
+      "ter": "http://www.onvif.org/ver10/error", "wsa": "http://schemas.xmlsoap.org/ws/2004/08/addressing",
+      "wsd": "http://schemas.xmlsoap.org/ws/2005/04/discovery", "dn": "http://www.onvif.org/ver10/network/wsdl"}
+SCOPES = ["onvif://www.onvif.org/Profile/Streaming", "onvif://www.onvif.org/type/video_encoder",
+          "onvif://www.onvif.org/type/Network_Video_Transmitter", "onvif://www.onvif.org/hardware/Surface",
+          "onvif://www.onvif.org/name/Surface%20Camera", "onvif://www.onvif.org/location/"]
+
+
+def envelope(body, header=""):
+    spaces = " ".join(f'xmlns:{k}="{v}"' for k, v in NS.items())
+    head = f"<s:Header>{header}</s:Header>" if header else ""
+    return f'<?xml version="1.0" encoding="UTF-8"?><s:Envelope {spaces}>{head}<s:Body>{body}</s:Body></s:Envelope>'.encode()
+
+
+def local(tag):
+    return tag.rpartition("}")[2]
+
+
+def text(node, name, default=""):
+    """第一個名稱相符的子孫元素的內容。"""
+    return next((e.text.strip() for e in node.iter() if local(e.tag) == name and e.text), default)
+
+
+class Onvif:
+    """收到的指令名稱對應同名的方法，回傳回應的內容；None 代表不支援。"""
+    MEDIA = {"GetProfiles", "GetProfile", "CreateProfile", "DeleteProfile", "GetStreamUri", "GetSnapshotUri",
+             "SetSynchronizationPoint", "GetGuaranteedNumberOfVideoEncoderInstances"}
+
+    def __init__(self, state):
+        self.state = state
+
+    def answer(self, name, request, address, media):
+        self.http = f"http://{address}:{HTTP_PORT}/onvif"
+        self.rtsp = f"rtsp://{address}:{RTSP_PORT}/camera"
+        if name == "GetServiceCapabilities":
+            inner = self.media_capabilities() if media else self.device_capabilities()
+            prefix = "trt" if media else "tds"
+            return f"<{prefix}:{name}Response>{inner}</{prefix}:{name}Response>"
+        method = getattr(self, "on_" + name, None)
+        if not method:
+            return None
+        with self.state.lock:
+            inner = method(request)
+        if inner is None:
+            return None
+        prefix = "trt" if name in self.MEDIA or "Video" in name or "Configuration" in name else "tds"
+        return f"<{prefix}:{name}Response>{inner}</{prefix}:{name}Response>"
+
+    # 裝置
+    def on_GetSystemDateAndTime(self, _):
+        t = time.gmtime()
+        utc = (f"<tt:Time><tt:Hour>{t.tm_hour}</tt:Hour><tt:Minute>{t.tm_min}</tt:Minute><tt:Second>{t.tm_sec}</tt:Second>"
+               f"</tt:Time><tt:Date><tt:Year>{t.tm_year}</tt:Year><tt:Month>{t.tm_mon}</tt:Month><tt:Day>{t.tm_mday}</tt:Day></tt:Date>")
+        return ("<tds:SystemDateAndTime><tt:DateTimeType>NTP</tt:DateTimeType><tt:DaylightSavings>false</tt:DaylightSavings>"
+                f"<tt:TimeZone><tt:TZ>UTC0</tt:TZ></tt:TimeZone><tt:UTCDateTime>{utc}</tt:UTCDateTime></tds:SystemDateAndTime>")
+
+    def on_GetDeviceInformation(self, _):
+        return ("<tds:Manufacturer>Surface</tds:Manufacturer><tds:Model>Surface Camera</tds:Model>"
+                f"<tds:FirmwareVersion>1.0</tds:FirmwareVersion><tds:SerialNumber>{self.state.data['id'][:8]}</tds:SerialNumber>"
+                "<tds:HardwareId>Surface</tds:HardwareId>")
+
+    def device_capabilities(self):
+        return ('<tds:Capabilities><tds:Network IPFilter="false" ZeroConfiguration="false" IPVersion6="false" DynDNS="false"/>'
+                '<tds:Security TLS1.1="false" TLS1.2="false" OnboardKeyGeneration="false" AccessPolicyConfig="false" X.509Token="false" '
+                'SAMLToken="false" KerberosToken="false" UsernameToken="false" HttpDigest="false" RELToken="false"/>'
+                '<tds:System DiscoveryResolve="true" DiscoveryBye="false" RemoteDiscovery="false" SystemBackup="false" '
+                'SystemLogging="false" FirmwareUpgrade="false"/></tds:Capabilities>')
+
+    def media_capabilities(self):
+        return ('<trt:Capabilities SnapshotUri="false" Rotation="false"><trt:ProfileCapabilities MaximumNumberOfProfiles="8"/>'
+                '<trt:StreamingCapabilities RTPMulticast="false" RTP_TCP="true" RTP_RTSP_TCP="true"/></trt:Capabilities>')
+
+    def on_GetServices(self, request):
+        full = text(request, "IncludeCapability").lower() in ("true", "1")
+        out = ""
+        for ns, path, caps in ((NS["tds"], "device_service", self.device_capabilities),
+                               (NS["trt"], "media_service", self.media_capabilities)):
+            extra = f"<tds:Capabilities>{caps()}</tds:Capabilities>" if full else ""
+            out += (f"<tds:Service><tds:Namespace>{ns}</tds:Namespace><tds:XAddr>{self.http}/{path}</tds:XAddr>{extra}"
+                    "<tds:Version><tt:Major>2</tt:Major><tt:Minor>6</tt:Minor></tds:Version></tds:Service>")
+        return out
+
+    def on_GetCapabilities(self, _):
+        return (f"<tds:Capabilities><tt:Device><tt:XAddr>{self.http}/device_service</tt:XAddr>"
+                "<tt:System><tt:DiscoveryResolve>true</tt:DiscoveryResolve><tt:DiscoveryBye>false</tt:DiscoveryBye>"
+                "<tt:RemoteDiscovery>false</tt:RemoteDiscovery><tt:SystemBackup>false</tt:SystemBackup><tt:SystemLogging>false</tt:SystemLogging>"
+                "<tt:FirmwareUpgrade>false</tt:FirmwareUpgrade><tt:SupportedVersions><tt:Major>2</tt:Major><tt:Minor>6</tt:Minor></tt:SupportedVersions>"
+                f"</tt:System></tt:Device><tt:Media><tt:XAddr>{self.http}/media_service</tt:XAddr><tt:StreamingCapabilities>"
+                "<tt:RTPMulticast>false</tt:RTPMulticast><tt:RTP_TCP>true</tt:RTP_TCP><tt:RTP_RTSP_TCP>true</tt:RTP_RTSP_TCP>"
+                "</tt:StreamingCapabilities></tt:Media></tds:Capabilities>")
+
+    def on_GetScopes(self, _):
+        return "".join(f"<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>{s}</tt:ScopeItem></tds:Scopes>" for s in SCOPES)
+
+    def on_GetHostname(self, _):
+        return "<tds:HostnameInformation><tt:FromDHCP>false</tt:FromDHCP><tt:Name>surface-display</tt:Name></tds:HostnameInformation>"
+
+    def on_GetEndpointReference(self, _):
+        return f"<tds:GUID>urn:uuid:{self.state.data['id']}</tds:GUID>"
+
+    def on_GetDiscoveryMode(self, _):
+        return "<tds:DiscoveryMode>Discoverable</tds:DiscoveryMode>"
+
+    def on_GetNetworkProtocols(self, _):
+        return "".join(f"<tds:NetworkProtocols><tt:Name>{n}</tt:Name><tt:Enabled>true</tt:Enabled><tt:Port>{p}</tt:Port></tds:NetworkProtocols>"
+                       for n, p in (("HTTP", HTTP_PORT), ("RTSP", RTSP_PORT)))
+
+    def on_GetNetworkInterfaces(self, _):
+        address = self.http.split("/")[2].split(":")[0]
+        mac = ":".join(self.state.data["id"].replace("-", "")[i:i + 2] for i in range(0, 12, 2))
+        return ('<tds:NetworkInterfaces token="net0"><tt:Enabled>true</tt:Enabled>'
+                f"<tt:Info><tt:Name>net0</tt:Name><tt:HwAddress>{mac}</tt:HwAddress><tt:MTU>1500</tt:MTU></tt:Info>"
+                "<tt:IPv4><tt:Enabled>true</tt:Enabled><tt:Config><tt:FromDHCP><tt:Address>"
+                f"{address}</tt:Address><tt:PrefixLength>24</tt:PrefixLength></tt:FromDHCP><tt:DHCP>true</tt:DHCP></tt:Config></tt:IPv4>"
+                "</tds:NetworkInterfaces>")
+
+    def on_GetNTP(self, _):
+        return "<tds:NTPInformation><tt:FromDHCP>true</tt:FromDHCP></tds:NTPInformation>"
+
+    def on_GetDNS(self, _):
+        return "<tds:DNSInformation><tt:FromDHCP>true</tt:FromDHCP></tds:DNSInformation>"
+
+    def on_GetUsers(self, _):
+        return ""
+
+    # 影像
+    def source(self, tag):
+        w, h = SIZES[0]
+        return (f'<{tag} token="source"><tt:Name>source</tt:Name><tt:UseCount>1</tt:UseCount><tt:SourceToken>camera</tt:SourceToken>'
+                f'<tt:Bounds x="0" y="0" width="{w}" height="{h}"/></{tag}>')
+
+    def encoder(self, tag):
+        d = self.state.data
+        return (f'<{tag} token="encoder"><tt:Name>encoder</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>H264</tt:Encoding>'
+                f"<tt:Resolution><tt:Width>{d['size'][0]}</tt:Width><tt:Height>{d['size'][1]}</tt:Height></tt:Resolution><tt:Quality>5</tt:Quality>"
+                f"<tt:RateControl><tt:FrameRateLimit>{d['fps']}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval>"
+                f"<tt:BitrateLimit>{d['kbps']}</tt:BitrateLimit></tt:RateControl>"
+                f"<tt:H264><tt:GovLength>{d['fps']}</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>"
+                "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"
+                "<tt:Port>0</tt:Port><tt:TTL>1</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
+                f"<tt:SessionTimeout>PT60S</tt:SessionTimeout></{tag}>")
+
+    def profile(self, tag, token):
+        if token == "main":
+            p = {"name": "main", "source": True, "encoder": True}
+        else:
+            p = self.state.data["profiles"][token]
+        return (f'<{tag} token="{escape(token)}" fixed="{"true" if token == "main" else "false"}"><tt:Name>{escape(p["name"])}</tt:Name>'
+                + (self.source("tt:VideoSourceConfiguration") if p["source"] else "")
+                + (self.encoder("tt:VideoEncoderConfiguration") if p["encoder"] else "") + f"</{tag}>")
+
+    def on_GetProfiles(self, _):
+        return "".join(self.profile("trt:Profiles", t) for t in ("main", *self.state.data["profiles"]))
+
+    def on_GetProfile(self, request):
+        token = text(request, "ProfileToken", "main")
+        return self.profile("trt:Profile", token) if token == "main" or token in self.state.data["profiles"] else None
+
+    def on_CreateProfile(self, request):
+        profiles = self.state.data["profiles"]
+        token = text(request, "Token") or f"profile{len(profiles) + 1}"
+        if token == "main" or (token not in profiles and len(profiles) >= 7):
+            return None
+        profiles[token] = {"name": text(request, "Name", token), "source": False, "encoder": False}
+        self.state.save()
+        return self.profile("trt:Profile", token)
+
+    def on_DeleteProfile(self, request):
+        if self.state.data["profiles"].pop(text(request, "ProfileToken"), None) is None:
+            return None
+        self.state.save()
+        return ""
+
+    def attach(self, request, part, value):
+        p = self.state.data["profiles"].get(text(request, "ProfileToken"))
+        if p:
+            p[part] = value
+            self.state.save()
+        return "" if p or text(request, "ProfileToken") == "main" else None
+
+    def on_AddVideoSourceConfiguration(self, r):
+        return self.attach(r, "source", True)
+
+    def on_AddVideoEncoderConfiguration(self, r):
+        return self.attach(r, "encoder", True)
+
+    def on_RemoveVideoSourceConfiguration(self, r):
+        return self.attach(r, "source", False)
+
+    def on_RemoveVideoEncoderConfiguration(self, r):
+        return self.attach(r, "encoder", False)
+
+    def on_GetVideoSources(self, _):
+        w, h = SIZES[0]
+        return (f'<trt:VideoSources token="camera"><tt:Framerate>30</tt:Framerate><tt:Resolution><tt:Width>{w}</tt:Width>'
+                f"<tt:Height>{h}</tt:Height></tt:Resolution></trt:VideoSources>")
+
+    def on_GetVideoSourceConfigurations(self, _):
+        return self.source("trt:Configurations")
+
+    on_GetCompatibleVideoSourceConfigurations = on_GetVideoSourceConfigurations
+
+    def on_GetVideoSourceConfiguration(self, _):
+        return self.source("trt:Configuration")
+
+    def on_GetVideoSourceConfigurationOptions(self, _):
+        w, h = SIZES[0]
+        bounds = "".join(f"<tt:{n}><tt:Min>{a}</tt:Min><tt:Max>{b}</tt:Max></tt:{n}>"
+                         for n, a, b in (("XRange", 0, 0), ("YRange", 0, 0), ("WidthRange", w, w), ("HeightRange", h, h)))
+        return (f"<trt:Options><tt:BoundsRange>{bounds}</tt:BoundsRange>"
+                "<tt:VideoSourceTokensAvailable>camera</tt:VideoSourceTokensAvailable></trt:Options>")
+
+    def on_GetVideoEncoderConfigurations(self, _):
+        return self.encoder("trt:Configurations")
+
+    on_GetCompatibleVideoEncoderConfigurations = on_GetVideoEncoderConfigurations
+
+    def on_GetVideoEncoderConfiguration(self, _):
+        return self.encoder("trt:Configuration")
+
+    def on_GetVideoEncoderConfigurationOptions(self, _):
+        sizes = "".join(f"<tt:ResolutionsAvailable><tt:Width>{w}</tt:Width><tt:Height>{h}</tt:Height></tt:ResolutionsAvailable>"
+                        for w, h in SIZES)
+        limits = "".join(f"<tt:{n}><tt:Min>{a}</tt:Min><tt:Max>{b}</tt:Max></tt:{n}>" for n, a, b in
+                         (("GovLengthRange", 1, 60), ("FrameRateRange", 1, 30), ("EncodingIntervalRange", 1, 1)))
+        h264 = f"{sizes}{limits}<tt:H264ProfilesSupported>Main</tt:H264ProfilesSupported>"
+        return ("<trt:Options><tt:QualityRange><tt:Min>1</tt:Min><tt:Max>10</tt:Max></tt:QualityRange>"
+                f"<tt:H264>{h264}</tt:H264><tt:Extension><tt:H264>{h264}<tt:BitrateRange><tt:Min>1000</tt:Min><tt:Max>12000</tt:Max>"
+                "</tt:BitrateRange></tt:H264></tt:Extension></trt:Options>")
+
+    def on_SetVideoEncoderConfiguration(self, request):
+        d = self.state.data
+        size = [int(text(request, "Width", "0")), int(text(request, "Height", "0"))]
+        if tuple(size) not in SIZES or text(request, "Encoding", "H264") != "H264":
+            return None
+        d["size"] = size
+        d["kbps"] = min(12000, max(1000, int(text(request, "BitrateLimit", str(d["kbps"])))))
+        self.state.save()   # 張數固定 30：鏡頭只有這一種
+        return ""
+
+    def on_GetGuaranteedNumberOfVideoEncoderInstances(self, _):
+        return "<trt:TotalNumber>1</trt:TotalNumber><trt:H264>1</trt:H264>"
+
+    def on_GetStreamUri(self, _):
+        return (f"<trt:MediaUri><tt:Uri>{self.rtsp}</tt:Uri><tt:InvalidAfterConnect>false</tt:InvalidAfterConnect>"
+                "<tt:InvalidAfterReboot>false</tt:InvalidAfterReboot><tt:Timeout>PT0S</tt:Timeout></trt:MediaUri>")
+
+    def on_SetSynchronizationPoint(self, _):
+        return ""   # 每秒本來就有一張完整畫面
+
+
+class Soap(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def do_POST(self):
+        peer = self.client_address[0]
+        size = int(self.headers.get("Content-Length") or 0)
+        if not self.server.guard.allows(peer) or size > 1 << 16:
+            self.close_connection = True
+            return self.send_error(403)
+        name = "?"
+        try:
+            body = next(e for e in ET.fromstring(self.rfile.read(size)) if local(e.tag) == "Body")
+            request = body[0]
+            name = local(request.tag)
+            answer = self.server.onvif.answer(name, request, self.connection.getsockname()[0], "media" in request.tag)
+        except (ET.ParseError, StopIteration, IndexError, ValueError) as e:
+            log(f"ONVIF 看不懂的要求：{e}")
+            answer = None
+        log(f"ONVIF {name}{'' if answer else '（不支援）'}")
+        if answer is None:
+            answer = ('<s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>ter:ActionNotSupported</s:Value></s:Subcode></s:Code>'
+                      '<s:Reason><s:Text xml:lang="en">Not supported</s:Text></s:Reason></s:Fault>')
+            code = 500
+        else:
+            code = 200
+        data = envelope(answer)
+        self.send_response(code)
+        self.send_header("Content-Type", "application/soap+xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+# ---- 讓主電腦找得到：WS-Discovery 和 surface-display.local ----
+
+def discovery_reply(state, data, address, number, instance):
+    """回應 Windows 的搜尋，不是在找攝影機就回傳 None。"""
+    root = ET.fromstring(data)
+    kind = text(root, "Action").rpartition("/")[2]
+    here = f"urn:uuid:{state.data['id']}"
+    body = next((e for e in root if local(e.tag) == "Body"), root)
+    if kind == "Probe":
+        types = text(body, "Types")
+        if types and not {t.rpartition(":")[2] for t in types.split()} & {"NetworkVideoTransmitter", "Device"}:
+            return None
+        tag, action = "ProbeMatch", "ProbeMatches"
+    elif kind == "Resolve" and text(body, "Address") == here:
+        tag, action = "ResolveMatch", "ResolveMatches"
+    else:
+        return None
+    match = endpoint(state, address)
+    header = (f"<wsa:MessageID>urn:uuid:{uuid.uuid4()}</wsa:MessageID><wsa:RelatesTo>{escape(text(root, 'MessageID'))}</wsa:RelatesTo>"
+              "<wsa:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:To>"
+              f"<wsa:Action>{NS['wsd']}/{action}</wsa:Action>"
+              f'<wsd:AppSequence InstanceId="{instance}" MessageNumber="{number}"/>')
+    return envelope(f"<wsd:{action}><wsd:{tag}>{match}</wsd:{tag}></wsd:{action}>", header)
+
+
+def endpoint(state, address):
+    return (f"<wsa:EndpointReference><wsa:Address>urn:uuid:{state.data['id']}</wsa:Address></wsa:EndpointReference>"
+            f"<wsd:Types>dn:NetworkVideoTransmitter tds:Device</wsd:Types><wsd:Scopes>{' '.join(SCOPES)}</wsd:Scopes>"
+            f"<wsd:XAddrs>http://{address}:{HTTP_PORT}/onvif/device_service</wsd:XAddrs><wsd:MetadataVersion>1</wsd:MetadataVersion>")
+
+
+def multicast(group, answer):
+    """在群播位址上等待問題。answer(內容, 對方) 回傳回應，None 就不回答。"""
+    address, port = group
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", port))
+        joined = 0
+        while True:
+            if time.monotonic() > joined:   # Wi-Fi 重連後要重新加入，所以每 30 秒做一次
+                joined = time.monotonic() + 30
+                for how in (socket.IP_DROP_MEMBERSHIP, socket.IP_ADD_MEMBERSHIP):
+                    try:
+                        s.setsockopt(socket.IPPROTO_IP, how, socket.inet_aton(address) + socket.inet_aton("0.0.0.0"))
+                    except OSError:
+                        pass
+            s.settimeout(30)
+            try:
+                data, peer = s.recvfrom(9000)
+                reply = answer(data, peer)
+                if reply:
+                    s.sendto(reply, group if peer[1] == port == ui.MDNS[1] else peer)
+            except (OSError, ValueError, IndexError, struct.error, ET.ParseError):
+                pass
+
+
+def mdns_reply(data, name, address):
+    """有人查詢 name 的 IPv4 就回傳回應封包，否則 None。"""
+    if len(data) < 12 or data[2] & 0x80:   # 這是別人的回應
+        return None
+    at = 12
+    for _ in range(struct.unpack_from(">H", data, 4)[0]):
+        asked, at = ui.dns_name(data, at)
+        kind = struct.unpack_from(">H", data, at)[0]
+        at += 4
+        if asked == name and kind in (1, 255):
+            labels = b"".join(bytes([len(p)]) + p for p in name.encode().split(b".")) + b"\0"
+            return data[:2] + struct.pack(">5H", 0x8400, 0, 1, 0, 0) + labels + \
+                struct.pack(">HHIH", 1, 0x8001, 120, 4) + socket.inet_aton(address)
+    return None
+
+
+class Threaded(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = os.name == "posix"
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        log(f"連線中斷：{sys.exc_info()[1]!r}")   # Windows 常直接切斷連線，不需要整段錯誤
+
+
+def serve(address=""):
+    state, guard = State(), Guard()
+    if os.path.exists(ui.CAMERA_LIVE):
+        os.remove(ui.CAMERA_LIVE)
+    instance, counter = int(time.time()), iter(range(1, 1 << 31))
+
+    def found(data, peer):
+        if not guard.allows(peer[0]):
+            return None
+        reply = discovery_reply(state, data, my_address(peer[0]), next(counter), instance)
+        if reply:
+            log("Windows 正在搜尋，已回應")
+        return reply
+    threading.Thread(target=multicast, args=(WSD, found), daemon=True).start()
+    threading.Thread(target=multicast, args=(ui.MDNS, lambda d, p: mdns_reply(d, NAME, my_address(p[0]))), daemon=True).start()
+    rtsp, soap = Threaded((address, RTSP_PORT), Rtsp), Threaded((address, HTTP_PORT), Soap)
+    for s in (rtsp, soap):
+        s.state, s.guard, s.onvif = state, guard, Onvif(state)
+    threading.Thread(target=soap.serve_forever, daemon=True).start()
+    log("攝影機服務已啟動")
+    rtsp.serve_forever()
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("LIBCAMERA_SOFTISP_MODE", "cpu")
+    if len(sys.argv) == 6 and sys.argv[1] in ("--capture", "--params"):
+        capture(*map(int, sys.argv[2:]), blank=sys.argv[1] == "--params")
+    elif len(sys.argv) == 1:
+        serve()
+    else:
+        sys.exit(__doc__)

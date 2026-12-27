@@ -1,0 +1,11 @@
+[Unit]
+Description=確認更新後的系統正常，不正常就回到原本的版本
+ConditionPathExists=/etc/phosphor-installed
+RequiresMountsFor=/boot/efi
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/surface-update confirm
+
+[Install]
+WantedBy=multi-user.target

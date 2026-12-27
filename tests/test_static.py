@@ -1,0 +1,720 @@
+"""不需要 Linux 映像就能跑的檢查。執行：python tests/test_static.py"""
+import http.server
+import types
+import json
+import io
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+import xml.etree.ElementTree as ET
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OVERLAY = ROOT / "overlay"
+BASH = os.environ.get("BASH_EXE") or shutil.which("bash")
+
+
+def scripts():
+    for p in ROOT.rglob("*"):
+        if p.is_file() and ".git" not in p.parts and "out" not in p.parts:
+            head = p.read_bytes()[:40]
+            if head.startswith(b"#!") and b"python" not in head and b"nft" not in head:
+                yield p
+
+
+def load_ui(name="surface-ui"):
+    path = str(OVERLAY / "usr/local/bin" / name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(mod)
+    return mod
+
+
+class Splash(unittest.TestCase):
+    THEME = OVERLAY / "usr/share/plymouth/themes/phosphor"
+
+    def test_images(self):
+        import re
+        script = (self.THEME / "phosphor.script").read_text(encoding="utf-8")
+        n = {k: int(re.search(rf"^{k} = (\d+);", script, re.M)[1]) for k in ("DRAW", "RISE", "COUNT")}
+        want = {f"p{i}.png" for i in range(n["DRAW"])} | {f"s{i}.png" for i in range(n["RISE"])} | {"final.png"}
+        want |= set(re.findall(r'Image\("(\w+\.png)"\)', script))
+        self.assertEqual({p.name for p in self.THEME.glob("*.png")}, want)
+        self.assertEqual(len(re.findall(r"^L\[\d+\]\.x", script, re.M)), n["COUNT"])
+        self.assertLess(sum(p.stat().st_size for p in self.THEME.iterdir()), 500_000)
+        for a, b in ("()", "{}"):
+            self.assertEqual(script.count(a), script.count(b))
+
+    def test_watch(self):
+        spec = importlib.util.spec_from_file_location("watch", ROOT / "tests/watch-splash.py")
+        watch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch)
+        final = bytearray(bytes(watch.BG) * (40 * 20))
+        for x in range(10, 30):
+            final[3 * (10 * 40 + x):3 * (10 * 40 + x) + 3] = bytes(watch.INK)
+        final = (40, 20, bytes(final))
+        points = watch.ink_points(final)
+        def screen(name, text):
+            d = bytearray(bytes(watch.BG) * (100 * 60))
+            for y in range(20 if name else 0):
+                d[3 * ((20 + y) * 100 + 30):3 * ((20 + y) * 100 + 70)] = final[2][3 * 40 * y:3 * 40 * (y + 1)]
+            if text:
+                d[0:3 * 60] = b"\xaa" * 180
+            return 100, 60, bytes(d)
+        self.assertEqual(watch.judge(screen(True, False), points, final), (1, False))
+        self.assertEqual(watch.judge(screen(True, True), points, final), (1, True))
+        self.assertEqual(watch.judge(screen(False, False), points, final), (0, False))
+
+
+class Install(unittest.TestCase):
+    """用假的系統工具執行安裝程式，確認該拒絕時完全沒有碰硬碟。真正的安裝由 install-test.sh 在虛擬機測。"""
+    DANGER = ("blockdev", "wipefs", "blkdiscard", "sfdisk", "mkfs.vfat", "mkfs.ext4", "mount", "umount", "efibootmgr", "tar")
+
+    def go(self, mode, request=None, tran="usb", disks="nvme0n1 disk nvme", ac="1", mounted="", installed=False):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            for sub in ("bin", "run/user/1000", "etc", "sys/block/nvme0n1/device", "sys/class/power_supply/AC"):
+                (d / sub).mkdir(parents=True)
+            put = lambda name, text: (d / name).write_text(text, encoding="utf-8", newline="\n")
+            fakes = {n: f'echo "{n} $*" >> "$LOG"; exit 1' for n in self.DANGER}
+            fakes |= {"findmnt": "echo /dev/sda2", "id": "echo 1000", "mountpoint": "exit 0", "lsblk": f"""case "$*" in
+                *PKNAME*) echo sda ;; *"TRAN /dev"*) echo {tran} ;; *NAME,TYPE,TRAN*) echo "sda disk usb"; printf '%b\\n' "{disks}" ;;
+                *SIZE*) echo 128035676160 ;; *MOUNTPOINTS*) echo "{mounted}" ;; *FSTYPE*) echo "BitLocker  ebd0a0a2" ;; esac"""}
+            for n, body in fakes.items():
+                put("bin/" + n, "#!/bin/bash\n" + body + "\n")
+                os.chmod(d / "bin" / n, 0o755)
+            put("sys/block/nvme0n1/device/model", "Test SSD  \n")
+            put("sys/block/nvme0n1/device/serial", "S123 \n")
+            put("sys/class/power_supply/AC/type", "Mains\n")
+            put("sys/class/power_supply/AC/online", ac + "\n")
+            if request:
+                put("run/user/1000/surface-install", request + "\n")
+            if installed:
+                put("etc/phosphor-installed", "")
+            script = 'export PATH="$PWD/bin:$PATH" LOG="$PWD/log" SYS="$PWD/sys" RUN="$PWD/run" ETC="$PWD/etc"; bash "$0" "$1"'
+            r = subprocess.run([BASH, "-c", script, (OVERLAY / "usr/local/sbin/surface-install").as_posix(), mode],
+                               cwd=d, capture_output=True, text=True, encoding="utf-8")
+            touched = (d / "log").read_text() if (d / "log").exists() else ""
+            state = d / "run/surface-install/status"
+            return r, touched, state.read_text(encoding="utf-8") if state.exists() else ""
+
+    def test_refuse(self):
+        good = "S123-128035676160"
+        for case in ({}, {"request": "S999-1"}, {"request": good, "tran": "nvme"}, {"request": good, "ac": "0"},
+                     {"request": good, "disks": "nvme0n1 disk nvme\\nnvme1n1 disk nvme"}, {"request": good, "disks": ""},
+                     {"request": good, "mounted": "/mnt"}, {"request": good, "installed": True}):
+            with self.subTest(case):
+                r, touched, state = self.go("run", **case)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(touched, "")
+                self.assertTrue(state.startswith("error|"), state + r.stderr)
+        r, touched, state = self.go("run", request=good)   # 條件都符合才會開始；假工具讓第一步就失敗
+        self.assertIn(touched.split()[0], ("blockdev", "wipefs"))
+        self.assertNotIn("mkfs", touched)
+        self.assertIn("清空內建硬碟時發生錯誤", state)
+
+    def test_info(self):
+        r, touched, state = self.go("info")
+        self.assertEqual((r.returncode, touched, state), (0, "", ""), r.stderr)
+        got = load_ui().install_target(r.stdout)
+        self.assertEqual(got, {"model": "Test SSD", "gb": "128", "content": "Windows（BitLocker 加密）", "id": "S123-128035676160"})
+        self.assertIsNone(load_ui().install_target("error"))
+        self.assertEqual(load_ui().install_progress("42|複製"), (.42, "複製"))
+        self.assertEqual(load_ui().install_progress("error|壞了"), (None, "壞了"))
+
+
+class Update(unittest.TestCase):
+    def setUp(self):
+        loader = importlib.machinery.SourceFileLoader("surface_update", str(OVERLAY / "usr/local/sbin/surface-update"))
+        self.m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        sys.dont_write_bytecode = True
+        loader.exec_module(self.m)
+        self.m.streaming = lambda: False
+        self.m.time = types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def serve(self, files, cut=0):
+        """假的 GitHub：cut 大於 0 時，第一次只送這麼多就斷線。"""
+        asked = []
+
+        class Web(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                nonlocal cut
+                data = files.get(self.path)
+                if data is None:
+                    return self.send_error(404)
+                asked.append(self.headers.get("Range"))
+                start = int((self.headers.get("Range") or "bytes=0-")[6:-1])
+                self.send_response(206 if start else 200)
+                self.send_header("Content-Length", str(len(data) - start))
+                self.end_headers()
+                part, cut = data[start:start + cut] if cut else data[start:], 0
+                self.wfile.write(part)
+
+            def log_message(self, *a):
+                pass
+        web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        return f"http://127.0.0.1:{web.server_port}", asked
+
+    def test_download(self):
+        data = os.urandom(3_000_000)
+        good = {"version": 105, "file": "phosphor-105.tar.zst", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        base, asked = self.serve({"/update.json": json.dumps(good).encode(), "/phosphor-105.tar.zst": data}, cut=0)
+        info = self.m.latest(base)
+        base2, asked = self.serve({"/phosphor-105.tar.zst": data}, cut=1_000_000)
+        info["url"] = base2 + "/phosphor-105.tar.zst"
+        pathlib.Path(self.dir, "phosphor-104.tar.zst").write_bytes(b"old")
+        path = self.m.download(info, self.dir, lambda: None, lambda p: None)
+        self.assertEqual(pathlib.Path(path).read_bytes(), data)
+        self.assertEqual(asked, [None, "bytes=1000000-"])          # 斷線後從斷掉的地方接著下載
+        self.assertEqual(os.listdir(self.dir), ["phosphor-105.tar.zst"])
+        info["sha256"] = "0" * 64
+        with self.assertRaises(self.m.Problem):
+            self.m.download(info, self.dir, lambda: None, lambda p: None)
+        self.assertEqual(os.listdir(self.dir), [])                 # 核對不符就刪除
+
+    def test_latest(self):
+        good = {"version": 105, "file": "phosphor-105.tar.zst", "size": 9, "sha256": "a" * 64}
+        for bad in ({"version": "105"}, {"file": "../x"}, {"file": "phosphor-106.tar.zst"}, {"size": 0},
+                    {"size": 1 << 40}, {"sha256": "zz"}, {"sha256": None}):
+            with self.subTest(bad), self.assertRaises(self.m.Problem):
+                self.m.latest(self.serve({"/update.json": json.dumps(good | bad).encode()})[0])
+        with self.assertRaises(self.m.Problem):
+            self.m.latest(self.serve({})[0])
+        self.m.fetch = lambda url: io.BytesIO(json.dumps(good).encode())
+        source = (OVERLAY / "etc/phosphor-update").read_text().strip()
+        self.assertEqual(self.m.latest(source)["url"],
+                         "https://github.com/hmgvibe/phosphor/releases/download/build-105/phosphor-105.tar.zst")
+
+    def test_text(self):
+        ui = load_ui()
+        line = json.dumps({"state": "downloading", "version": 105, "progress": .5, "text": ""})
+        self.assertEqual(ui.update_text(line), ("downloading", "正在下載版本 105（50%）"))
+        self.assertEqual(ui.update_text(""), ("", ""))
+        self.assertIn("104", ui.update_text("", "104")[1])
+        for junk in ("[]", "3", "{}", '{"state": "ready"}'):
+            self.assertEqual(ui.update_text(junk), ("", ""))
+
+    def test_slot(self):
+        """開機環境檔要剛好 1024 位元組，GRUB 才認得；兩個開機設定都要能選系統區。"""
+        slot = (OVERLAY / "usr/local/sbin/surface-slot").as_posix()
+        for sub in ("EFI/BOOT", "EFI/debian"):
+            pathlib.Path(self.dir, sub).mkdir(parents=True)
+        r = subprocess.run([BASH, slot, "esp", ".", "AAA", "BBB", "12AB-34CD"], cwd=self.dir, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = pathlib.Path(self.dir, "EFI/phosphor/grubenv")
+        self.assertEqual(env.read_bytes(), b"# GRUB Environment Block\nslot=a\ntry=\n".ljust(1024, b"#"))
+        subprocess.run([BASH, slot, "env", "EFI/phosphor/grubenv", "a", "b"], cwd=self.dir, check=True)
+        self.assertEqual(env.read_bytes(), b"# GRUB Environment Block\nslot=a\ntry=b\n".ljust(1024, b"#"))
+        for sub in ("BOOT", "debian"):
+            cfg = pathlib.Path(self.dir, "EFI", sub, "grub.cfg").read_text()
+            self.assertIn("--set=esp 12AB-34CD", cfg)
+            self.assertLess(cfg.index("save_env"), cfg.index("configfile"))
+            self.assertNotIn("\\$", cfg)
+
+
+class Files(unittest.TestCase):
+    def test_lf(self):
+        for p in ROOT.rglob("*"):
+            if p.is_file() and p.suffix != ".png" and not {".git", "out", "__pycache__"} & set(p.parts):
+                self.assertNotIn(b"\r\n", p.read_bytes(), p)
+
+    def test_syntax(self):
+        found = list(scripts())
+        self.assertGreaterEqual(len(found), 9)
+        for p in found:
+            r = subprocess.run([BASH, "-n", p.as_posix()], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{p}: {r.stderr}")
+
+    def test_no_build_step_touches_real_disks(self):
+        text = (ROOT / "build.sh").read_text(encoding="utf-8")
+        for word in ("/dev/sd", "/dev/nvme", "losetup", "grub-install"):
+            self.assertNotIn(word, text)
+
+
+class Ui(unittest.TestCase):
+    def setUp(self):
+        self.ui = load_ui()
+
+    def test_wifi(self):
+        text = "\n".join([
+            " :24:5745 MHz:WPA2:Home", "*:78:2432 MHz:WPA2:Home", " :90:5180 MHz:WPA1 WPA2:A\\:B",
+            " :50:5975 MHz:WPA3:Six", " :30:2412 MHz::Open", " :10:2412 MHz:WPA2:", "壞掉的行"])
+        nets = self.ui.parse_wifi(text)
+        self.assertEqual([n["ssid"] for n in nets], ["Home", "A:B", "Six", "Open"])
+        self.assertEqual(nets[0]["band"], "2.4 GHz")
+        self.assertTrue(nets[0]["active"])
+        self.assertEqual([n["band"] for n in nets[1:3]], ["5 GHz", "6 GHz"])
+        self.assertFalse(nets[3]["secure"])
+
+    def test_host(self):
+        for good in ("192.168.1.20", "MY-PC", "pc.local"):
+            self.assertTrue(self.ui.valid_host(good), good)
+        for bad in ("", "-x", "a b", "$(id)", "a;b", "a\n"):
+            self.assertFalse(self.ui.valid_host(bad), bad)
+
+    def test_quality_matches_session(self):
+        """主畫面顯示的解析度和碼率要和 surface-session 實際用的一樣。"""
+        script = (OVERLAY / "usr/local/bin/surface-session").read_text(encoding="utf-8")
+        for key, _, note in self.ui.QUALITY:
+            m = re.search(rf"^ +{key}\) +set -- (\d+)x(\d+) \d+ (\d+)000 --(no-)?yuv444", script, re.M)
+            self.assertIsNotNone(m, key)
+            self.assertIn(f"{m[1]} × {m[2]}", note)
+            self.assertIn(f"{m[3]} Mbps", note)
+            self.assertEqual("4:4:4" in note, m[4] is None, key)
+
+    def test_saved_quality(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.ui.QUALITY_FILE = os.path.join(d, "new", "quality")
+            self.assertEqual(self.ui.read_quality(), "wifi")
+            self.ui.write_line(self.ui.QUALITY_FILE, "full444")
+            self.assertEqual(self.ui.read_quality(), "full444")
+            self.ui.write_line(self.ui.QUALITY_FILE, "壞掉")
+            self.assertEqual(self.ui.read_quality(), "wifi")
+
+    def test_status_text(self):
+        nets = self.ui.parse_wifi("*:82:5785 MHz:WPA2:Home")
+        self.assertEqual(self.ui.wifi_text(nets), "Home　5 GHz　82%")
+        self.assertEqual(self.ui.wifi_text([]), "未連線")
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.ui.battery_text(d), "關機、重新開機")
+            self.ui.write_line(os.path.join(d, "BAT1", "capacity"), "86")
+            self.ui.write_line(os.path.join(d, "BAT1", "status"), "Charging")
+            self.assertEqual(self.ui.battery_text(d), "電量 86%　充電中")
+
+    def test_camera_order(self):
+        rear, front = "\\_SB_.PCI0.I2C3.CAMR", "\\_SB_.PCI0.I2C2.CAMF"
+        self.assertEqual(self.ui.camera_order([rear, front]), [front, rear])
+
+    def test_host_online(self):
+        with socket.create_server(("127.0.0.1", 0)) as srv:
+            port = srv.getsockname()[1]
+            self.assertTrue(self.ui.host_online("127.0.0.1", port))
+        self.assertFalse(self.ui.host_online("127.0.0.1", port))
+
+
+class Auto(unittest.TestCase):
+    """用 5 秒一步的時間軸走過各種情況。"""
+    @classmethod
+    def setUpClass(cls):
+        cls.ui = load_ui()
+
+    def setUp(self):
+        self.auto, self.now, self.idle = self.ui.Auto(), 0, 5
+
+    def run_for(self, seconds, online, mode=None, enabled=True, touch=False, page=False):
+        """回傳這段時間內的動作 [(第幾秒, 動作)]；遇到 connect 就停下。"""
+        out, t = [], 0
+        while t < seconds:
+            t += 5; self.now += 5
+            self.idle = 0 if touch else self.idle + 5
+            a = self.auto.step(self.now, online, self.idle, mode, enabled, self.idle >= (60 if page else 5))
+            if a:
+                out.append((t, a))
+            if a == "connect":
+                break
+        return out
+
+    def stream(self, seconds, retry):
+        start = self.now
+        self.assertEqual(self.run_for(seconds, True, "stream"), [])
+        self.auto.ended(self.now, self.now - start, retry)
+
+    def test_boot_connects(self):
+        self.assertEqual(self.run_for(60, True), [(5, "connect")])
+
+    def test_disabled(self):
+        self.assertEqual(self.run_for(300, True, enabled=False), [])
+
+    def test_offline_blank_then_host_starts(self):
+        self.assertEqual(self.run_for(3600, False), [(605, "blank")])
+        self.assertEqual(self.run_for(60, True), [(5, "connect")])
+        self.assertFalse(self.auto.blank)
+
+    def test_blank_connects_without_waiting(self):
+        """熄屏時沒有人在操作，不用再等 60 秒。"""
+        self.auto.BLANK_AFTER = 15
+        self.assertEqual([a for _, a in self.run_for(30, False, page=True)], ["blank"])
+        self.assertLess(self.idle, 60)
+        self.assertEqual(self.run_for(10, True, page=True), [(5, "connect")])
+
+    def test_touch_wakes_offline(self):
+        self.run_for(700, False)
+        self.assertEqual(self.run_for(5, False, touch=True), [(5, "wake")])
+        self.assertEqual(self.run_for(900, False), [(600, "blank")])
+
+    def test_long_stream_then_shutdown(self):
+        """看了很久沒碰 Surface，關機後仍要先顯示面板 10 分鐘。"""
+        self.run_for(5, True); self.stream(7200, retry=False)
+        self.assertEqual([a for _, a in self.run_for(560, False)], [])
+        self.assertEqual([a for _, a in self.run_for(120, False)], ["blank"])
+        self.assertEqual([a for _, a in self.run_for(30, True)], ["connect"])
+
+    def test_manual_exit_stays(self):
+        self.run_for(5, True); self.stream(300, retry=False)
+        self.assertEqual([a for _, a in self.run_for(3000, True)], ["blank"])
+        self.assertEqual(self.run_for(5, True, touch=True), [(5, "wake")])
+        self.assertEqual(self.run_for(5, True, touch=True), [(5, "connect")])
+
+    def test_one_missed_check_is_not_offline(self):
+        self.run_for(5, True); self.stream(300, retry=False)
+        self.run_for(10, False)
+        self.assertEqual(self.run_for(300, True), [])
+        self.run_for(15, False)
+        self.assertEqual(self.run_for(300, True), [(5, "connect")])
+
+    def test_retry_limit(self):
+        for _ in range(3):
+            self.assertEqual([a for _, a in self.run_for(30, True)], ["connect"])
+            self.stream(10, retry=True)
+        self.assertEqual(self.run_for(300, True), [])
+        self.auto.started()
+        self.assertEqual([a for _, a in self.run_for(30, True)], ["connect"])
+
+    def test_does_not_interrupt(self):
+        self.assertEqual(self.run_for(300, True, touch=True), [])
+        self.assertEqual(self.run_for(300, True, page=True)[0][1], "connect")
+        self.assertGreaterEqual(self.idle, 60)
+
+    def test_moonlight_open(self):
+        self.assertEqual(self.run_for(3000, True, "gui"), [])
+        self.assertEqual([a for _, a in self.run_for(900, False, "gui")], ["blank"])
+
+    def test_stream_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "log")
+            self.assertEqual(self.ui.stream_state(p), "starting")
+            for text, want in (("Starting video stream...", "starting"),
+                               ("Received first video packet after 200 ms", "ok"),
+                               ("Received first video packet after 200 ms\nConnection terminated: 0", "ok"),
+                               ("Received first video packet after 200 ms\nConnection terminated: -100", "lost")):
+                self.ui.write_line(p, text)
+                self.assertEqual(self.ui.stream_state(p), want)
+
+
+class Brightness(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "需要 bash")
+    def test_off_and_on(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = pathlib.Path(d, "brightnessctl")
+            fake.write_text('#!/bin/bash\necho "$*" >> calls\necho 1000\n', encoding="utf-8", newline="\n")
+            fake.chmod(0o755)
+            script = (OVERLAY / "usr/local/bin/surface-brightness").as_posix()
+            subprocess.run(["bash", "-c", 'cd "$1"; export PATH="$PWD:$PATH" XDG_RUNTIME_DIR=.\n'
+                            'for a in on off off on on off up; do bash "$2" $a >/dev/null; done', "_", d, script], check=True)
+            calls = pathlib.Path(d, "calls").read_text(encoding="utf-8").splitlines()
+            off, on = "-q -c backlight -s set 0", "-q -c backlight -r"
+            # 重複熄屏不能把 0 存成原本的亮度；熄屏時按音量鍵只會恢復
+            self.assertEqual(calls, [off, on, off, on])
+
+    @unittest.skipUnless(shutil.which("bash"), "需要 bash")
+    def test_range(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = pathlib.Path(d, "brightnessctl")
+            fake.write_text("""#!/bin/bash
+[ "${!#}" = max ] && { echo 100000; exit; }
+echo "$*"
+""", encoding="utf-8", newline="\n")
+            fake.chmod(0o755)
+            script = (OVERLAY / "usr/local/bin/surface-brightness").as_posix()
+            for way, sign in (("up", 1), ("down", -1)):
+                out = subprocess.run(["bash", "-c", 'cd "$1"; PATH="$PWD:$PATH" bash "$2" "$3"', "_", d, script, way],
+                                     capture_output=True, text=True, check=True).stdout
+                m = re.search(r"-e(\d+) -n(\d+) set (\d+)%([+-])", out)
+                exp, low, step = int(m[1]), int(m[2]), int(m[3])
+                self.assertEqual(m[4], "+" if sign > 0 else "-")
+                now, presses = (low, 0) if sign > 0 else (100000, 0)
+                while now != (100000 if sign > 0 else low):
+                    percent = (now / 100000) ** (1 / exp) * 100 + sign * step
+                    now = min(max(round((percent / 100) ** exp * 100000), low), 100000)
+                    presses += 1
+                    self.assertLess(presses, 30)
+                self.assertGreater(presses, 8)
+                self.assertGreaterEqual(low, 1000)
+
+
+class Grub(unittest.TestCase):
+    def test_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            for v in ("6.12.117+deb13-amd64", "7.3.9-3-surface", "7.3.10-1-surface"):
+                (d / f"vmlinuz-{v}").touch()
+                (d / f"initrd.img-{v}").touch()
+            (d / "vmlinuz-9.9-surface").touch()  # 沒有 initrd，不可列入
+            (d / "uuid").write_text("1234-uuid\n")
+            env = dict(os.environ, BOOT=d.as_posix(), UUID_FILE=(d / "uuid").as_posix())
+            r = subprocess.run([BASH, (OVERLAY / "usr/local/sbin/surface-update-grub").as_posix()],
+                               env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            cfg = (d / "grub/grub.cfg").read_text()
+            order = [line.split("(")[1].split(")")[0] for line in cfg.splitlines()
+                     if line.startswith("menuentry") and "Phosphor" in line]
+            self.assertEqual(order, ["7.3.10-1-surface", "7.3.9-3-surface", "6.12.117+deb13-amd64"])
+            self.assertIn("root=UUID=1234-uuid ro rootwait", cfg)
+            self.assertIn("set fallback=", cfg)
+
+
+
+def load_tool(name):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / "tools" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Settings(unittest.TestCase):
+    def test_add(self):
+        tool = load_tool("add-settings")
+        slot = b"".join(b"%-511s\n" % (tool.SLOT + b"%06d" % i) for i in range(tool.SECTORS))
+        with tempfile.TemporaryDirectory() as d:
+            img, tar, out = (os.path.join(d, n) for n in ("a.img", "s.tar", "o.img"))
+            pathlib.Path(img).write_bytes(b"x" * 5120 + slot + b"y" * 5120)
+            (pathlib.Path(d) / "host").write_text("192.168.0.2\n")
+            with tarfile.open(tar, "w") as t:
+                t.add(os.path.join(d, "host"), "display/host")
+            tool.main(img, tar, out)
+            data = pathlib.Path(out).read_bytes()
+            self.assertEqual((data[:5120], data[-5120:], len(data)), (b"x" * 5120, b"y" * 5120, 10240 + len(slot)))
+            pathlib.Path(d, "slot.tar").write_bytes(data[5120:-5120])
+            with tarfile.open(os.path.join(d, "slot.tar")) as t:
+                self.assertEqual(t.getnames(), ["display/host"])
+            with self.assertRaises(ValueError):  # 已經用掉的不能再放一次
+                tool.main(out, tar)
+
+    @unittest.skipUnless(shutil.which("mke2fs"), "需要 mke2fs")
+    def test_backup(self):
+        tool = load_tool("backup-settings")
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d, "root")
+            want = {"etc/NetworkManager/system-connections/家裡 5G.nmconnection": b"[wifi]\n",
+                    "home/display/.config/surface-display/host": b"192.168.0.2\n",
+                    "home/display/.config/Moonlight Game Streaming Project/Moonlight.conf": b"k" * 9000}
+            for name, data in want.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(data)
+            fs, img, tar = (os.path.join(d, n) for n in ("fs", "disk.img", "s.tar"))
+            subprocess.run(["mke2fs", "-q", "-t", "ext4", "-L", "surface-root", "-O", "^metadata_csum_seed,^orphan_file",
+                            "-d", root, fs, "32M"], check=True)
+            gpt = bytearray(1 << 20)
+            gpt[512:520] = b"EFI PART"
+            struct.pack_into("<QII", gpt, 512 + 72, 2, 128, 128)
+            gpt[1024:1040] = tool.ROOT_TYPE.bytes_le
+            struct.pack_into("<Q", gpt, 1024 + 32, 2048)
+            pathlib.Path(img).write_bytes(bytes(gpt) + pathlib.Path(fs).read_bytes())
+            tool.main(img, tar)
+            with tarfile.open(tar) as t:
+                got = {m.name: t.extractfile(m).read() for m in t}
+            self.assertEqual(got, {"wifi/家裡 5G.nmconnection": b"[wifi]\n", "display/host": b"192.168.0.2\n",
+                                   "moonlight/Moonlight.conf": b"k" * 9000})
+
+
+
+class Share(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ui, cls.share = load_ui(), load_ui("surface-camera-share")
+
+    def ask(self, onvif, name, inner="", kind="media"):
+        body = f'<{name} xmlns="http://www.onvif.org/ver10/{kind}/wsdl">{inner}</{name}>'
+        got = onvif.answer(name, ET.fromstring(body), "192.168.0.7", kind == "media")
+        return got and ET.fromstring(self.share.envelope(got))
+
+    def test_onvif(self):
+        """Windows 加入攝影機時的指令；設定要留到下次開機。"""
+        m = self.share
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "surface-display", "camera-onvif")
+            onvif = m.Onvif(m.State(path))
+            for name in ("GetServiceCapabilities", "GetSystemDateAndTime", "GetDeviceInformation", "GetHostname",
+                         "GetNetworkProtocols", "GetCapabilities", "GetServices", "GetScopes"):
+                self.assertIsNotNone(self.ask(onvif, name, kind="device"), name)
+            for name in ("GetServiceCapabilities", "GetVideoSources", "GetProfiles", "GetVideoSourceConfigurations",
+                         "GetVideoEncoderConfigurations", "GetVideoEncoderConfigurationOptions", "GetVideoEncoderConfiguration"):
+                self.assertIsNotNone(self.ask(onvif, name), name)
+            self.assertEqual(m.text(self.ask(onvif, "GetStreamUri"), "Uri"), "rtsp://192.168.0.7:8554/camera")
+            self.assertIsNone(self.ask(onvif, "SystemReboot", kind="device"))
+            size = "<Configuration><Encoding>H264</Encoding><Width>{}</Width><Height>{}</Height><BitrateLimit>99999</BitrateLimit></Configuration>"
+            self.assertIsNone(self.ask(onvif, "SetVideoEncoderConfiguration", size.format(640, 480)))
+            self.assertIsNotNone(self.ask(onvif, "SetVideoEncoderConfiguration", size.format(1280, 720)))
+            self.assertIsNotNone(self.ask(onvif, "CreateProfile", "<Name>a&amp;b</Name><Token>t1</Token>"))
+            self.assertIsNotNone(self.ask(onvif, "AddVideoEncoderConfiguration", "<ProfileToken>t1</ProfileToken>"))
+            again = m.State(path)
+            self.assertEqual(again.data, onvif.state.data)
+            self.assertEqual((again.data["size"], again.data["kbps"]), ([1280, 720], 12000))
+            self.assertIn("a&b", [e.text for e in self.ask(m.Onvif(again), "GetProfiles").iter()])
+
+    def test_discovery(self):
+        """Windows 11 實際送出的搜尋內容。"""
+        probe = ('<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" '
+                 'xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:wsd="http://schemas.xmlsoap.org/ws/2005/04/discovery" '
+                 'xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><soap:Header><wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>'
+                 '<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</wsa:Action><wsa:MessageID>urn:uuid:1</wsa:MessageID>'
+                 '</soap:Header><soap:Body><wsd:Probe><wsd:Types>dn:NetworkVideoTransmitter</wsd:Types></wsd:Probe></soap:Body></soap:Envelope>')
+        with tempfile.TemporaryDirectory() as d:
+            state = self.share.State(os.path.join(d, "camera-onvif"))
+            got = ET.fromstring(self.share.discovery_reply(state, probe.encode(), "192.168.0.7", 1, 1))
+            self.assertEqual(self.share.text(got, "RelatesTo"), "urn:uuid:1")
+            self.assertEqual(self.share.text(got, "XAddrs"), "http://192.168.0.7:8555/onvif/device_service")
+            printer = probe.replace("NetworkVideoTransmitter", "PrintDeviceType").encode()
+            self.assertIsNone(self.share.discovery_reply(state, printer, "192.168.0.7", 2, 1))
+
+    def test_rtsp(self):
+        """從連線到收到影像走一遍：拆開封包後，內容要和編碼器送出的完全一樣。"""
+        m = self.share
+        frames = [[b"\x67\x4d\x40\x28\xff", b"\x68\xee\x3c\x80", b"\x65" + bytes([i % 255 + 1]) * n]
+                  for i, n in enumerate((1, 1398, 1399, 1400, 1401, 2796, 2797, 90000))]
+        with tempfile.TemporaryDirectory() as d:
+            child, data = os.path.join(d, "child.py"), os.path.join(d, "data")
+            with open(data, "wb") as f:
+                for i, units in enumerate(frames):
+                    m.write_frame(f, b"".join(b"\0\0\0\1" + n for n in units), i * 3000)
+            with open(child, "w", encoding="utf-8") as f:
+                f.write(f"import sys, time\nsys.stdout.buffer.write(open({data!r}, 'rb').read())\nsys.stdout.flush()\ntime.sleep(30)\n")
+            m.COMMAND, m.ui.CAMERA_LIVE = [sys.executable, child, "x"], os.path.join(d, "live")
+            m.State.parameter_sets = lambda self: (frames[0][0], frames[0][1])
+            server = m.Threaded(("127.0.0.1", 0), m.Rtsp)
+            server.state = m.State(os.path.join(d, "camera-onvif"))
+            server.guard = type("G", (), {"ok": False, "allows": lambda self, a: self.ok})()
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with socket.create_connection(server.server_address, 5) as s:   # 不是主電腦：直接關閉
+                    self.assertEqual(s.recv(10), b"")
+                server.guard.ok = True
+                with socket.create_connection(server.server_address, 5) as s, s.makefile("rwb") as f:
+                    def call(method, extra=""):
+                        f.write(f"{method} rtsp://x/camera RTSP/1.0\r\nCSeq: 1\r\n{extra}\r\n".encode())
+                        f.flush()
+                        head = b""
+                        while not head.endswith(b"\r\n\r\n"):
+                            head += f.readline()
+                        size = next((int(x.split(b":")[1]) for x in head.split(b"\r\n") if x.startswith(b"Content-Length")), 0)
+                        self.assertIn(b"200 OK", head)
+                        return f.read(size)
+                    self.assertIn(b"profile-level-id=4D4028", call("DESCRIBE"))
+                    self.assertFalse(os.path.exists(m.ui.CAMERA_LIVE))   # 還沒播放，不能打開鏡頭
+                    call("SETUP", "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")
+                    call("PLAY")
+                    got, units, part, seq = [], [], b"", None
+                    while len(got) < len(frames):
+                        mark, channel, size = struct.unpack(">BBH", f.read(4))
+                        p = f.read(size)
+                        self.assertEqual(mark, 0x24)
+                        if channel:
+                            continue
+                        number = struct.unpack_from(">H", p, 2)[0]
+                        self.assertIn(seq, (None, (number - 1) & 0xFFFF))
+                        seq, body = number, p[12:]
+                        self.assertLessEqual(len(body), 1400)
+                        if body[0] & 31 == 28:
+                            part = (bytes([body[0] & 0xE0 | body[1] & 31]) if body[1] & 0x80 else part) + body[2:]
+                            if body[1] & 0x40:
+                                units.append(part)
+                        else:
+                            units.append(body)
+                        if p[1] & 0x80:
+                            got.append(units)
+                            units = []
+                    self.assertEqual(got, frames)
+                    self.assertTrue(os.path.exists(m.ui.CAMERA_LIVE))
+                for _ in range(100):   # 對方離開後要停止拍攝
+                    if not os.path.exists(m.ui.CAMERA_LIVE):
+                        break
+                    time.sleep(.05)
+                self.assertFalse(os.path.exists(m.ui.CAMERA_LIVE))
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_names(self):
+        """用本機連線測查詢和回答，不送到區域網路。"""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))
+
+            def serve():
+                for _ in range(2):
+                    data, peer = s.recvfrom(9000)
+                    s.sendto(self.share.mdns_reply(data, self.share.NAME, "192.168.0.7") or b"junk", peer)
+            threading.Thread(target=serve, daemon=True).start()
+            self.assertEqual(self.ui.mdns_lookup("Surface-Display.local", 2, s.getsockname()), ["192.168.0.7"])
+            self.assertEqual(self.ui.mdns_lookup("other.local", .5, s.getsockname()), [])
+
+    def test_find(self):
+        """假的 Apollo 在本機廣播自己。名稱和網路上的一致才記名稱，否則記位址。"""
+        name = lambda n: b"".join(bytes([len(p)]) + p for p in n.encode().split(b".")) + b"\0"
+        rec = lambda owner, kind, data: name(owner) + struct.pack(">HHIH", kind, 1, 60, len(data)) + data
+        body = {"text": ""}
+
+        class Info(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body["text"].encode())
+
+            def log_message(self, *a):
+                pass
+        web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Info)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0))
+
+        def serve():
+            while True:
+                try:
+                    q, peer = s.recvfrom(9000)
+                    kind = struct.unpack_from(">H", q, self.ui.dns_name(q, 12)[1])[0]
+                    one = "studio." + self.ui.NVSTREAM
+                    s.sendto(b"junk", peer)
+                    s.sendto(q[:2] + struct.pack(">5H", 0x8400, 0, 1, 0, 2) + rec(self.ui.NVSTREAM, kind, name(one)) +
+                             rec(one, 33, struct.pack(">3H", 0, 0, 47989) + name("studio.local")) +
+                             rec("studio.local", 1, bytes([127, 0, 0, 1])), peer)
+                except OSError:
+                    return
+        threading.Thread(target=serve, daemon=True).start()
+        find = lambda: self.ui.find_hosts(.6, s.getsockname(), web.server_port)
+        try:
+            for shown, save in (("Studio", "Studio"), ("書房電腦", "127.0.0.1")):
+                body["text"] = f"<root><hostname>{shown}</hostname><uniqueid>A1</uniqueid></root>"
+                self.assertEqual(find(), [{"name": shown, "address": "127.0.0.1", "save": save}])
+            body["text"] = "<html>路由器</html>"
+            self.assertEqual(find(), [])
+        finally:
+            web.shutdown()
+            web.server_close()
+            s.close()
+
+    def test_log_tail(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "log")
+            self.assertEqual(self.ui.log_tail(path, 3), "")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("一\n二\n三\n" + "x" * 500 + "\n")
+            self.assertEqual(self.ui.log_tail(path, 2), "三\n" + "x" * 150)
+
+    def test_choice(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.ui.CAMERA_FILE = os.path.join(d, "camera")
+            self.assertEqual(self.ui.read_camera(), ("CAMF", 0))
+            self.ui.write_line(self.ui.CAMERA_FILE, "CAMR 2")
+            self.assertEqual(self.ui.read_camera(), ("CAMR", 2))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

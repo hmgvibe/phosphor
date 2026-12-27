@@ -1,0 +1,73 @@
+#!/bin/sh
+# 串流控制：surface-session back | stop | open | pair [位址] | stream wifi|full|full444
+set -eu
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/surface-display"
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/moonlight.log"
+RUN="${XDG_RUNTIME_DIR:-/tmp}"
+CLI="$RUN/surface-cli-stream"    # 存在：目前是主畫面按鈕開的串流
+MANUAL="$RUN/surface-manual"       # 存在：使用者自己按電源鍵離開，不要自動連回去
+BACK="$RUN/surface-back-to-gui"  # 存在：這次串流結束後要打開 Moonlight
+MOONLIGHT=${MOONLIGHT:-/opt/moonlight/AppRun}
+# 聲音只從主電腦出：Moonlight 沒有關閉聲音的選項，所以用 SDL 的無聲輸出（SDL2、SDL3 的變數名稱不同）
+export SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy
+mkdir -p "$CONF" "$(dirname "$LOG")"
+
+front() { swaymsg -q 'workspace number 1; [app_id="tw.surface.display"] focus' || true; }
+moonlight() {
+  rc=0
+  "$MOONLIGHT" "$@" > "$LOG" 2>&1 || rc=$?
+  running || [ -e "$BACK" ] || front   # 換畫質時舊的結束、新的已經在跑，就不要切走
+  return $rc
+}
+running() { pgrep -x moonlight >/dev/null; }
+stop() {
+  rm -f "$BACK"
+  running || return 0
+  pkill -TERM -x moonlight || true   # TERM：不管在哪一層都整個關閉
+  for _ in 1 2 3 4 5 6 7 8 9 10; do running || return 0; sleep 0.3; done
+  pkill -KILL -x moonlight || true
+}
+host() {
+  [ -s "$CONF/host" ] || { echo "還沒設定主電腦" >&2; exit 2; }
+  head -n1 "$CONF/host"
+}
+
+case "${1:-}" in
+  # 電源鍵：串流 → Moonlight → 主畫面 → 主畫面第一頁
+  back)
+    if running; then
+      : > "$MANUAL"
+      # Moonlight 收到 INT 時，串流中只會結束串流；不在串流時才會關閉自己
+      if [ -e "$CLI" ]; then : > "$BACK"; fi
+      pkill -INT -x moonlight || true
+    else
+      rm -f "$CLI" "$BACK"
+      front
+      pkill -USR1 -x surface-ui || true
+    fi ;;
+  stop) stop; front ;;
+  open) stop; moonlight ;;
+  pair) stop; h=${2:-$(host)}; moonlight pair "$h" ;;
+  stream)
+    h=$(host)
+    # 碼率單位是 Kbps。數值是起始值，可以依網路調整。
+    case "${2:-wifi}" in
+      wifi)    set -- 1824x1216 60 15000 --no-yuv444 ;;
+      full)    set -- 2736x1824 60 40000 --no-yuv444 ;;
+      full444) set -- 2736x1824 60 80000 --yuv444 ;;
+      *) echo "不認得的畫質：$2" >&2; exit 2 ;;
+    esac
+    stop
+    : > "$LOG"   # 先清掉上次的紀錄，surface-ui 靠它判斷有沒有斷線
+    echo $$ > "$CLI"
+    rc=0
+    moonlight stream "$h" Desktop --resolution "$1" --fps "$2" --bitrate "$3" "$4" \
+      --video-codec HEVC --video-decoder hardware --display-mode fullscreen \
+      --no-touchscreen-trackpad --audio-on-host || rc=$?
+    # 換畫質時新的串流已經接手，不要動它的標記
+    [ "$(cat "$CLI" 2>/dev/null)" = $$ ] || exit $rc
+    rm -f "$CLI"
+    if [ -e "$BACK" ]; then rm -f "$BACK"; moonlight; exit; fi
+    exit $rc ;;
+  *) sed -n '2p' "$0"; exit 2 ;;
+esac

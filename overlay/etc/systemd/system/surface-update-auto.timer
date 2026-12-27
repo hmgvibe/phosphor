@@ -1,0 +1,11 @@
+[Unit]
+Description=開機 10 分鐘後和每 6 小時檢查系統更新
+ConditionPathExists=/etc/phosphor-installed
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=6h
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

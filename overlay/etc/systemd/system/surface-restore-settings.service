@@ -1,0 +1,12 @@
+[Unit]
+Description=第一次開機時還原備份的設定
+RequiresMountsFor=/boot/efi
+ConditionPathExists=/boot/efi/settings.tar
+Before=NetworkManager.service getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/surface-restore-settings
+
+[Install]
+WantedBy=multi-user.target

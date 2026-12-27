@@ -1,0 +1,2 @@
+# 從隨身碟開機時，內建硬碟一出現就設為唯讀。只有使用者在畫面上確認安裝時才暫停（surface-install）。
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme*", TEST!="/run/surface-install/allow", RUN+="/usr/sbin/blockdev --setro /dev/%k"

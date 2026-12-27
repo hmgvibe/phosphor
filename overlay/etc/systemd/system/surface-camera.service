@@ -1,0 +1,5 @@
+[Unit]
+Description=載入鏡頭驅動
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/surface-camera-load

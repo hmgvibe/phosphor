@@ -1,0 +1,57 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+permissions:
+  contents: write
+concurrency:
+  group: build
+  cancel-in-progress: true
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Static checks
+        run: |
+          python3 tests/test_static.py
+          bash tests/test-back-key.sh
+          grep -rlE '^#!.*(/sh|bash)$' --exclude-dir=.git . | xargs shellcheck -S warning -x
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mmdebstrap debian-archive-keyring curl gpg fdisk e2fsprogs dosfstools mtools uuid-runtime git zstd xz-utils qemu-system-x86 ovmf netpbm ffmpeg
+      - name: Build image
+        run: sudo MIRROR=http://deb.debian.org/debian VERSION=$((GITHUB_RUN_NUMBER + 100)) bash ./build.sh
+      - name: Boot test
+        run: sudo bash tests/boot-test.sh out/surface-display.img boot-test
+      - name: Install test
+        run: sudo bash tests/install-test.sh out/surface-display.img boot-test out/phosphor-$((GITHUB_RUN_NUMBER + 100)).tar.zst
+      - name: Keep boot test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-test
+          path: boot-test
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Compress
+        run: |
+          sudo chown -R "$USER:" out
+          cd out
+          xz -T0 -3 surface-display.img
+          sha256sum surface-display.img.xz > surface-display.img.xz.sha256
+          ls -l
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 所有測試都通過才會到這裡。已安裝的 Surface 會自動更新到最新的 release
+          v=$((GITHUB_RUN_NUMBER + 100))
+          gh release create "build-$v" --target "$GITHUB_SHA" --draft --title "Phosphor $v" \
+            --notes "surface-display.img.xz：寫入隨身碟用。phosphor-$v.tar.zst：給已安裝的系統自動更新用。" \
+            out/surface-display.img.xz out/surface-display.img.xz.sha256 "out/phosphor-$v.tar.zst" out/update.json
+          gh release edit "build-$v" --draft=false --latest   # 檔案都上傳完才公開

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Plymouth 會把字型和所有顯示卡驅動放進開機檔。動畫用核心內建的 simpledrm 顯示，也沒有文字，
+# 所以全部移除，從隨身碟載入才快。真正的顯示卡驅動在系統分割區，之後照常載入。
+set -e
+PREREQ="plymouth"
+case "${1:-}" in prereqs) echo "$PREREQ"; exit 0 ;; esac
+[ -n "${DESTDIR:-}" ] || exit 1
+rm -rf "$DESTDIR/usr/share/fonts" "$DESTDIR/etc/fonts" "$DESTDIR/var/cache/fontconfig" \
+  "$DESTDIR/usr/share/plymouth/debian-logo.png" "$DESTDIR/usr/share/plymouth/themes/phosphor/final.png"
+for lib in "$DESTDIR/lib" "$DESTDIR/usr/lib"; do
+  rm -rf "$lib"/modules/*/kernel/drivers/gpu/drm "$lib/firmware/i915" "$lib/firmware/xe"
+done

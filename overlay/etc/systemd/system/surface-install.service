@@ -1,0 +1,12 @@
+[Unit]
+Description=把系統安裝到內建硬碟（只由畫面上的確認步驟啟動）
+ConditionPathExists=!/etc/phosphor-installed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/surface-install run
+# 不管成功、失敗或中斷，都恢復唯讀保護
+ExecStopPost=-/usr/local/sbin/surface-install protect
+PrivateMounts=yes
+RuntimeDirectory=surface-install
+RuntimeDirectoryPreserve=yes

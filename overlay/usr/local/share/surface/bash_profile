@@ -1,0 +1,13 @@
+# tty1 自動登入後直接進入顯示器介面
+if [ "$(tty)" = /dev/tty1 ] && [ -z "$WAYLAND_DISPLAY" ]; then
+  export XDG_CURRENT_DESKTOP=sway LIBVA_DRIVER_NAME=iHD
+  # 虛擬機沒有顯示卡加速，只在測試時允許軟體繪圖
+  if systemd-detect-virt -q --vm; then export WLR_RENDERER_ALLOW_SOFTWARE=1; unset LIBVA_DRIVER_NAME
+    if [ -r /run/surface-test.env ]; then . /run/surface-test.env; fi
+  fi
+  mkdir -p "$HOME/.local/state"
+  sway -c /etc/sway/surface.conf > "$HOME/.local/state/sway.log" 2>&1
+  # Sway 異常結束時不要瘋狂重啟
+  sleep 3
+  exit
+fi

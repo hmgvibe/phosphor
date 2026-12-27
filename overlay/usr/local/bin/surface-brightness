@@ -1,0 +1,18 @@
+#!/bin/bash
+# 螢幕亮度：surface-brightness up | down | off | on
+# off 只關背光、記住原本亮度，不關閉螢幕輸出，這樣觸控才能喚醒；on 恢復。
+set -eu
+OFF="${XDG_RUNTIME_DIR:-/tmp}/surface-screen-off"  # 存在：目前熄屏中
+on() { [ -e "$OFF" ] || return 0; brightnessctl -q -c backlight -r >/dev/null; rm -f "$OFF"; }
+case "${1:-}" in
+  up) step=5%+ ;;
+  down) step=5%- ;;
+  off) [ ! -e "$OFF" ] || exit 0; : > "$OFF"; brightnessctl -q -c backlight -s set 0; exit ;;
+  on) on; exit ;;
+  *) sed -n '2p' "$0"; exit 2 ;;
+esac
+if [ -e "$OFF" ]; then on; exit; fi
+# 用指數曲線，讓每一格看起來差不多；最暗保留最大亮度的 1%，不會變成全黑。
+max=$(brightnessctl -c backlight max)
+min=$((max / 100)); [ "$min" -ge 1 ] || min=1
+exec brightnessctl -q -c backlight -e4 -n"$min" set "$step"

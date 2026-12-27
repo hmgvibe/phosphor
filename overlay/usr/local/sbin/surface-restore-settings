@@ -1,0 +1,29 @@
+#!/bin/bash
+# 還原 tools/add-settings.py 放進映像的設定，完成後從開機分割區清掉（那裡 Windows 也讀得到）。
+set -eu
+export LC_ALL=C.UTF-8  # Wi-Fi 名稱可能是中文
+src=/boot/efi/settings.tar
+home=/home/display/.config
+if head -c 21 "$src" | grep -q '^SURFACE-SETTINGS-SLOT$'; then rm -f "$src"; exit 0; fi  # 沒有放設定
+
+tmp=$(mktemp -d /run/settings.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+tar -xf "$src" -C "$tmp" --no-same-owner --no-same-permissions
+own() { install -o display -g display "$@"; }
+shopt -s nullglob
+for f in "$tmp"/wifi/*.nmconnection; do
+  install -o root -g root -m 600 "$f" /etc/NetworkManager/system-connections/
+done
+own -d -m 700 "$home"
+own -d -m 755 "$home/surface-display" "$home/Moonlight Game Streaming Project"
+for name in host quality auto camera camera-share camera-onvif; do
+  if [ -f "$tmp/display/$name" ]; then own -m 644 "$tmp/display/$name" "$home/surface-display/$name"; fi
+done
+if [ -f "$tmp/moonlight/Moonlight.conf" ]; then
+  own -m 600 "$tmp/moonlight/Moonlight.conf" "$home/Moonlight Game Streaming Project/Moonlight.conf"
+fi
+sync
+dd if=/dev/zero of="$src" bs=4096 count=64 conv=notrunc,fsync status=none
+rm -f "$src"
+sync
+echo "設定已還原"

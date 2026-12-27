@@ -1,0 +1,11 @@
+[Unit]
+Description=第一次開機時產生 SSH 主機金鑰
+ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
+Before=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+
+[Install]
+WantedBy=multi-user.target

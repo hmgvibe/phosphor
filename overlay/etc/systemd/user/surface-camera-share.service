@@ -1,0 +1,9 @@
+[Unit]
+Description=把鏡頭傳給主電腦
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/surface-camera-share
+ExecStopPost=/bin/rm -f %t/surface-camera-live
+Restart=always
+RestartSec=1

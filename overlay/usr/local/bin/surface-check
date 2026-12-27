@@ -1,0 +1,46 @@
+#!/bin/bash
+# 系統檢查：列出核心、解碼、觸控、網路和資源用量。
+ok()  { printf '[通過] %s\n' "$*"; }
+bad() { printf '[問題] %s\n' "$*"; }
+inf() { printf '       %s\n' "$*"; }
+
+k=$(uname -r)
+case $k in *surface*) ok "核心 $k" ;; *) bad "核心是 $k，不是 surface 核心（可能是 Secure Boot 擋下）" ;; esac
+
+va=$(vainfo --display drm 2>/dev/null)
+for p in HEVCMain HEVCMain444; do
+  if grep -qE "VAProfile$p *:.*VAEntrypointVLD" <<<"$va"; then ok "硬體解碼 $p"; else bad "沒有硬體解碼 $p"; fi
+done
+
+names=$(cat /sys/class/input/event*/device/name 2>/dev/null)
+if pgrep -x iptsd >/dev/null; then ok "觸控服務 iptsd 執行中"; else bad "iptsd 沒有執行"; fi
+if grep -qiE 'touch' <<<"$names"; then ok "找到觸控裝置"; else bad "沒有觸控裝置"; fi
+if grep -qiE 'stylus|pen' <<<"$names"; then ok "找到筆"; else bad "沒有找到筆"; fi
+
+w=$(nmcli -t -f IN-USE,SIGNAL,FREQ,RATE device wifi list --rescan no 2>/dev/null | grep '^\*' | head -1)
+if [ -n "$w" ]; then
+  IFS=: read -r _ sig freq rate <<<"$w"; ok "Wi-Fi 已連線"; inf "訊號 $sig%，$freq，$rate"
+else inf "Wi-Fi 沒有連線"; fi
+h=$(head -n1 "${XDG_CONFIG_HOME:-$HOME/.config}/surface-display/host" 2>/dev/null)
+if [ -n "$h" ]; then
+  if p=$(ping -c 10 -i 0.2 -W 1 "$h" 2>/dev/null); then
+    ok "主電腦有回應"; inf "$(tail -2 <<<"$p" | tr '\n' ' ')"
+  else inf "主電腦沒有回應 ping（Windows 可能擋掉，不代表不能串流）"; fi
+fi
+
+b=$(ls -d /sys/class/backlight/*/ 2>/dev/null | head -1)
+if [ -n "$b" ] && [ -w "${b}brightness" ]; then ok "可以調整螢幕亮度"; else bad "不能調整螢幕亮度"; fi
+
+if [ -e /etc/phosphor-installed ]; then ok "系統已安裝在內建硬碟"; fi
+for d in /sys/block/nvme*; do
+  [ -e "$d" ] && [ ! -e /etc/phosphor-installed ] || continue
+  if [ "$(cat "$d/ro")" = 1 ]; then ok "內建硬碟 ${d##*/} 已設為唯讀"; else bad "內建硬碟 ${d##*/} 可以寫入"; fi
+done
+
+u=$(df -BM --output=used / | tail -1 | tr -dc 0-9)
+if [ "$u" -le 5120 ]; then ok "系統占用 $u MB"; else bad "系統占用 $u MB，超過 5 GB"; fi
+m=$(free -m | awk '/^Mem/{print $3}')
+if [ "$m" -le 700 ]; then ok "記憶體使用 $m MB"; else bad "記憶體使用 $m MB，超過 700 MB"; fi
+t=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -1)
+[ -z "$t" ] || inf "最高溫度 $((t / 1000)) 度"
+inf "開機時間：$(systemd-analyze time 2>/dev/null | head -1 | sed 's/.*= //')"

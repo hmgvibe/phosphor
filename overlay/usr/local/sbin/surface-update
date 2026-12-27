@@ -1,0 +1,244 @@
+#!/usr/bin/python3
+"""從 GitHub 更新安裝在內建硬碟的系統。更新來源寫在 /etc/phosphor-update。
+用法：surface-update auto      定時檢查；有新版就在背景下載並準備好，重新開機後套用
+      surface-update now       使用者按「檢查更新」
+      surface-update confirm   開機後確認這一版正常；試用的版本不正常就重新開機，回到原本的版本
+下載走 HTTPS，並核對大小和 SHA-256。狀態寫在 /run/surface-update/status，給主畫面顯示。"""
+import hashlib, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
+
+RUN = "/run/surface-update"
+STATE = "/var/lib/surface"
+VERSION_FILE = "/etc/phosphor-version"
+SOURCE_FILE = "/etc/phosphor-update"
+PREFERENCE = "/home/display/.config/surface-display/update"
+SLOT = ["/usr/local/sbin/surface-slot"]
+CHUNK = 1 << 20
+MAX_SIZE = 4 << 30
+
+
+class Problem(Exception):
+    """可以直接給使用者看的錯誤。"""
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    os.replace(path + ".new", path)
+
+
+def remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def number(text):
+    return int(text) if text.isdigit() else 0
+
+
+def current():
+    return number(read(VERSION_FILE))
+
+
+def status(state, version=0, progress=0, text=""):
+    write(os.path.join(RUN, "status"), json.dumps(
+        {"state": state, "version": version, "progress": round(progress, 3), "text": text}, ensure_ascii=False))
+
+
+def last_status():
+    try:
+        got = json.loads(read(os.path.join(RUN, "status")))
+        return got if isinstance(got, dict) else {}
+    except ValueError:
+        return {}
+
+
+def fetch(url, start=0):
+    headers = {"User-Agent": "phosphor-update"}
+    if start:
+        headers["Range"] = f"bytes={start}-"
+    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30)
+
+
+def latest(base):
+    """最新版的資訊。每個欄位都檢查過才使用。"""
+    try:
+        with fetch(base + "/update.json") as r:
+            info = json.loads(r.read(65536))
+    except (OSError, ValueError) as e:
+        raise Problem(f"無法檢查更新，請確認網路連線。（{e}）") from None
+    try:
+        good = (type(info["version"]) is int and info["version"] > 0 and type(info["size"]) is int and
+                0 < info["size"] <= MAX_SIZE and info["file"] == f"phosphor-{info['version']}.tar.zst" and
+                re.fullmatch(r"[0-9a-f]{64}", info["sha256"]))
+    except (KeyError, TypeError):
+        good = False
+    if not good:
+        raise Problem("更新資訊的格式不正確，沒有更新。")
+    # 檢查之後可能又出了新版，所以固定下載這一版，不用「最新」的網址
+    info["url"] = base.replace("/latest/download", f"/download/build-{info['version']}") + "/" + info["file"]
+    return info
+
+
+def streaming():
+    return subprocess.run(["pgrep", "-x", "moonlight"], capture_output=True).returncode == 0
+
+
+def download(info, folder, wait, show):
+    """下載到 folder，中斷後接著下載。wait() 在串流時會等待，避免搶頻寬。"""
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, info["file"])
+    for old in os.listdir(folder):       # 其他版本留下的檔案
+        if old != info["file"]:
+            remove(os.path.join(folder, old))
+    have = os.path.getsize(path) if os.path.exists(path) else 0
+    if have > info["size"]:
+        remove(path)
+        have = 0
+    if shutil.disk_usage(folder).free < info["size"] - have + (200 << 20):
+        raise Problem("硬碟空間不足，不能下載更新。")
+    tries = 0
+    while have < info["size"]:
+        wait()
+        before = have
+        try:
+            with fetch(info["url"], have) as r, open(path, "ab" if have else "wb") as f:
+                if have and r.status != 206:   # 伺服器不支援接續，重新開始
+                    f.truncate(0)
+                    have = 0
+                began = time.monotonic()
+                while have < info["size"] and (part := r.read(min(CHUNK, info["size"] - have))):
+                    f.write(part)
+                    have += len(part)
+                    show(have / info["size"])
+                    if time.monotonic() - began > 20:   # 每 20 秒看一次有沒有開始串流
+                        began = time.monotonic()
+                        if streaming():
+                            break
+        except OSError as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code in (403, 404, 416):
+                remove(path)
+                raise Problem(f"無法下載更新（{e.code}）。") from None
+        tries = 0 if have > before else tries + 1
+        if tries >= 5:
+            raise Problem("下載中斷，之後會再試。")
+        if tries:
+            time.sleep(3 * tries)
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while part := f.read(CHUNK):
+            digest.update(part)
+    if digest.hexdigest() != info["sha256"]:
+        remove(path)
+        raise Problem("更新檔核對不符，已經刪除，沒有更新。")
+    return path
+
+
+def stage(path, show):
+    p = subprocess.Popen([*SLOT, "stage", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for line in p.stdout:
+        if line.strip().isdigit():
+            show(int(line) / 100)
+    error = p.stderr.read().strip()
+    if p.wait():
+        raise Problem(error.splitlines()[-1] if error else "準備更新時發生錯誤。")
+
+
+def update(manual):
+    where = subprocess.run([*SLOT, "where"], capture_output=True, text=True)
+    if where.returncode:
+        raise Problem(where.stderr.strip())
+    here = where.stdout.split()
+    if len(here) > 1 and here[0] != here[1]:
+        raise Problem("剛更新的版本還在確認中，請幾分鐘後再試。")
+    old = last_status()
+    if manual:
+        status("checking")
+    info = latest(read(SOURCE_FILE))
+    version = info["version"]
+    if old.get("state") == "ready" and old.get("version") == version:
+        return status("ready", version)
+    if version <= current():
+        return status("current", current())
+    if not manual and version == number(read(STATE + "/update-failed")):
+        raise Problem(f"版本 {version} 先前無法正常啟動，會略過它，等下一版。")
+
+    def wait():
+        while not manual and streaming():
+            time.sleep(60)
+    path = download(info, STATE + "/update", wait, lambda p: status("downloading", version, p))
+    wait()
+    status("preparing", version)
+    remove(STATE + "/update-pending")
+    stage(path, lambda p: status("preparing", version, p))
+    write(STATE + "/update-pending", str(version))   # 之後若又從這一區開機，就代表新版沒有成功
+    remove(path)
+    status("ready", version)
+
+
+def healthy(pids=lambda n: subprocess.run(["pgrep", "-x", n], capture_output=True, text=True).stdout.split()):
+    """主畫面和 Sway 正在執行；回傳它們的編號，用來確認沒有一直重新啟動。"""
+    found = [pids(n) for n in ("sway", "surface-ui")]
+    return found if all(found) else None
+
+
+def confirm(limit=300, steady=60):
+    limit = float(os.environ.get("PHOSPHOR_TRIAL_LIMIT", limit))
+    here = subprocess.run([*SLOT, "where"], capture_output=True, text=True, check=True).stdout.split()
+    if here[0] == here[1]:
+        failed = read(STATE + "/update-pending")
+        if failed:
+            write(STATE + "/update-failed", failed)
+            remove(STATE + "/update-pending")
+            print(f"版本 {failed} 無法正常啟動，已回到版本 {current()}")
+        return
+    start = since = time.monotonic()
+    seen = None
+    while time.monotonic() - start < limit:
+        now = healthy()
+        if now is None or now != seen:
+            seen, since = now, time.monotonic()
+        elif time.monotonic() - since >= steady:
+            subprocess.run([*SLOT, "env", "/boot/efi/EFI/phosphor/grubenv", here[0], ""], check=True)
+            print(f"版本 {current()} 正常，設為預設")
+            return
+        time.sleep(2)
+    print("這一版的主畫面沒有正常啟動，重新開機回到原本的版本", flush=True)
+    subprocess.run(["systemctl", "reboot"], check=True)
+
+
+def main(mode):
+    if mode == "confirm":
+        return confirm()
+    if mode not in ("auto", "now"):
+        sys.exit(__doc__)
+    if mode == "auto" and read(PREFERENCE) == "off":
+        return None
+    import fcntl
+    os.makedirs(RUN, exist_ok=True)
+    with open(os.path.join(RUN, "lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("已經在更新")
+            return None
+        try:
+            update(mode == "now")
+        except Problem as e:
+            print(e, file=sys.stderr)
+            status("error", 0, 0, str(e))
+            sys.exit(1 if mode == "now" else 0)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "")

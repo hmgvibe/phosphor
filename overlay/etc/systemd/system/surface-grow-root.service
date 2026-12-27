@@ -1,0 +1,11 @@
+[Unit]
+Description=第一次開機時把系統分割區擴展到整支隨身碟
+ConditionPathExists=!/var/lib/surface/root-grown
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/surface-grow-root
+
+[Install]
+WantedBy=multi-user.target

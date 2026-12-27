@@ -1,0 +1,30 @@
+#!/bin/bash
+# 載入鏡頭驅動，等感光元件出現。結果寫進 /run/surface-camera.log，鏡頭頁出錯時會顯示。
+firmware() { # Intel 的韌體不能散布，所以第一次使用時從 Microsoft 的驅動包取出
+  local fw=/usr/lib/firmware/intel/ipu/ipu4p_fw.bin URL CAB FW tmp
+  [ ! -s "$fw" ] || return 0
+  # shellcheck disable=SC1091
+  . /etc/surface-camera-firmware
+  tmp=$(mktemp -d /var/tmp/camera.XXXXXX)
+  python3 -c 'import shutil, sys, urllib.request as u; shutil.copyfileobj(u.urlopen(sys.argv[1], timeout=20), open(sys.argv[2], "wb"))' "$URL" "$tmp/cab" &&
+    echo "$CAB  $tmp/cab" | sha256sum -c --quiet - &&
+    cabextract -q -F cpd_component_signed.bin -d "$tmp" "$tmp/cab" &&
+    echo "$FW  $tmp/cpd_component_signed.bin" | sha256sum -c --quiet - &&
+    install -D -m 644 "$tmp/cpd_component_signed.bin" "$fw"
+  rm -rf "$tmp"
+  [ -s "$fw" ] || echo "沒有下載到鏡頭韌體，請確認已經連上網路，再打開鏡頭一次" > /run/surface-camera.log
+}
+firmware || true
+if [ ! -s /usr/lib/firmware/intel/ipu/ipu4p_fw.bin ] && ! systemd-detect-virt -q --vm; then
+  chmod 644 /run/surface-camera.log; exit 0
+fi
+modprobe -a udmabuf intel-ipu6 intel-ipu6-isys dw9719 ov5693 ov8865 ov7251
+for _ in $(seq 1 16); do
+  if grep -qs ov5693 /sys/class/video4linux/*/name; then break; fi
+  sleep 0.5
+done
+{
+  grep -hs 'ov5693\|ov8865' /sys/class/video4linux/*/name || echo "沒有找到感光元件"
+  dmesg | grep -iE 'ipu[46]|ov5693|ov8865|dw9719|int3472' | sed -E 's/^\[ *[0-9.]+\] //' | tail -n 14
+} > /run/surface-camera.log
+chmod 644 /run/surface-camera.log
