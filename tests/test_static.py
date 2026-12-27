@@ -204,12 +204,33 @@ class Update(unittest.TestCase):
         self.assertEqual(self.m.latest(source)["url"],
                          "https://github.com/hmgvibe/phosphor/releases/download/build-105/phosphor-105.tar.zst")
 
+    def test_apply(self):
+        """沒有準備好的更新就不動；有的話才設定試用並重新開機。"""
+        ran = []
+        self.m.STATE = self.dir
+        self.m.subprocess = types.SimpleNamespace(run=lambda a, **k: ran.append(a[-1]) or types.SimpleNamespace(returncode=0, stderr=""))
+        with self.assertRaises(self.m.Problem):
+            self.m.apply()
+        self.assertEqual(ran, [])
+        self.m.write(self.dir + "/update-ready", "105")
+        self.m.apply()
+        self.assertEqual(ran, ["try", "reboot"])
+        self.assertEqual((self.m.read(self.dir + "/update-pending"), os.path.exists(self.dir + "/update-ready")), ("105", False))
+
     def test_text(self):
         ui = load_ui()
         line = json.dumps({"state": "downloading", "version": 105, "progress": .5, "text": ""})
         self.assertEqual(ui.update_text(line), ("downloading", "正在下載版本 105（50%）"))
         self.assertEqual(ui.update_text(""), ("", ""))
         self.assertIn("104", ui.update_text("", "104")[1])
+        self.assertEqual(ui.update_text("", "", "105")[0], "ready")
+        note = ui.update_notice
+        self.assertEqual(note("", "", "", ""), ("", ""))
+        self.assertEqual(note("105", "104", "", "")[0], "ready")
+        self.assertEqual(note("", "105", "", "")[0], "done")
+        self.assertEqual(note("", "105", "", "done 105")[0], "")
+        self.assertEqual(note("", "105", "106", "done 105")[0], "failed")
+        self.assertEqual(note("", "105", "106", "failed 106")[0], "")
         for junk in ("[]", "3", "{}", '{"state": "ready"}'):
             self.assertEqual(ui.update_text(junk), ("", ""))
 

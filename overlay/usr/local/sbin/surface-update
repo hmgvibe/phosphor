@@ -1,7 +1,8 @@
 #!/usr/bin/python3
 """從 GitHub 更新安裝在內建硬碟的系統。更新來源寫在 /etc/phosphor-update。
-用法：surface-update auto      定時檢查；有新版就在背景下載並準備好，重新開機後套用
+用法：surface-update auto      定時檢查；有新版就在背景下載並準備好，等使用者按下更新
       surface-update now       使用者按「檢查更新」
+      surface-update apply     重新開機並試用準備好的版本
       surface-update confirm   開機後確認這一版正常；試用的版本不正常就重新開機，回到原本的版本
 下載走 HTTPS，並核對大小和 SHA-256。狀態寫在 /run/surface-update/status，給主畫面顯示。"""
 import hashlib, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
@@ -53,14 +54,6 @@ def current():
 def status(state, version=0, progress=0, text=""):
     write(os.path.join(RUN, "status"), json.dumps(
         {"state": state, "version": version, "progress": round(progress, 3), "text": text}, ensure_ascii=False))
-
-
-def last_status():
-    try:
-        got = json.loads(read(os.path.join(RUN, "status")))
-        return got if isinstance(got, dict) else {}
-    except ValueError:
-        return {}
 
 
 def fetch(url, start=0):
@@ -161,12 +154,11 @@ def update(manual):
     here = where.stdout.split()
     if len(here) > 1 and here[0] != here[1]:
         raise Problem("剛更新的版本還在確認中，請幾分鐘後再試。")
-    old = last_status()
     if manual:
         status("checking")
     info = latest(read(SOURCE_FILE))
     version = info["version"]
-    if old.get("state") == "ready" and old.get("version") == version:
+    if version == number(read(STATE + "/update-ready")):
         return status("ready", version)
     if version <= current():
         return status("current", current())
@@ -179,11 +171,26 @@ def update(manual):
     path = download(info, STATE + "/update", wait, lambda p: status("downloading", version, p))
     wait()
     status("preparing", version)
-    remove(STATE + "/update-pending")
+    remove(STATE + "/update-ready")
     stage(path, lambda p: status("preparing", version, p))
-    write(STATE + "/update-pending", str(version))   # 之後若又從這一區開機，就代表新版沒有成功
+    write(STATE + "/update-ready", str(version))
     remove(path)
     status("ready", version)
+
+
+def apply():
+    """使用者按下「重新開機並更新」。沒有按的話，平常重新開機仍是原本的版本。"""
+    version = read(STATE + "/update-ready")
+    if not version:
+        raise Problem("沒有準備好的更新。")
+    p = subprocess.run([*SLOT, "try"], capture_output=True, text=True)
+    if p.returncode:
+        raise Problem(p.stderr.strip())
+    write(STATE + "/update-pending", version)   # 之後若又從這一區開機，就代表新版沒有成功
+    remove(STATE + "/update-ready")
+    if hasattr(os, "sync"):
+        os.sync()
+    subprocess.run(["systemctl", "reboot"], check=True)
 
 
 def healthy(pids=lambda n: subprocess.run(["pgrep", "-x", n], capture_output=True, text=True).stdout.split()):
@@ -210,6 +217,7 @@ def confirm(limit=300, steady=60):
             seen, since = now, time.monotonic()
         elif time.monotonic() - since >= steady:
             subprocess.run([*SLOT, "env", "/boot/efi/EFI/phosphor/grubenv", here[0], ""], check=True)
+            write(STATE + "/update-done", str(current()))
             print(f"版本 {current()} 正常，設為預設")
             return
         time.sleep(2)
@@ -220,7 +228,7 @@ def confirm(limit=300, steady=60):
 def main(mode):
     if mode == "confirm":
         return confirm()
-    if mode not in ("auto", "now"):
+    if mode not in ("auto", "now", "apply"):
         sys.exit(__doc__)
     if mode == "auto" and read(PREFERENCE) == "off":
         return None
@@ -230,14 +238,14 @@ def main(mode):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            print("已經在更新")
-            return None
+            print("正在下載或準備更新，請稍後再試。", file=sys.stderr)
+            sys.exit(1 if mode == "apply" else 0)
         try:
-            update(mode == "now")
+            apply() if mode == "apply" else update(mode == "now")
         except Problem as e:
             print(e, file=sys.stderr)
             status("error", 0, 0, str(e))
-            sys.exit(1 if mode == "now" else 0)
+            sys.exit(0 if mode == "auto" else 1)
 
 
 if __name__ == "__main__":

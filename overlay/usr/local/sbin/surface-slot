@@ -1,10 +1,11 @@
 #!/bin/bash
-# 內建硬碟有兩個系統區 A、B。更新寫進沒在用的那一區，下次開機試用一次；確認正常才設為預設，否則自動回到原本那一區。
+# 內建硬碟有兩個系統區 A、B。更新寫進沒在用的那一區，使用者按下更新才重新開機試用；確認正常才設為預設，否則自動回到原本那一區。
 # 用法：surface-slot write 新系統資料夾 這一區的UUID A的UUID B的UUID 開機分割區ID   寫入這一區的設定
 #       surface-slot esp 開機分割區資料夾 A的UUID B的UUID 開機分割區ID             寫入選擇系統區的開機設定
 #       surface-slot env 檔案 預設區 試用區                                       改預設或試用（a、b 或空白）
 #       surface-slot where                                                      顯示「目前 預設 試用」
-#       surface-slot stage 更新檔.tar.zst                                        把更新寫進另一區並設為試用
+#       surface-slot stage 更新檔.tar.zst                                        把更新寫進另一區，還不會使用
+#       surface-slot try                                                         下次開機試用另一區
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8
 INSTALLED=${INSTALLED:-/etc/phosphor-installed}
@@ -122,7 +123,6 @@ stage() {
   sync
   umount "$new"
   e2fsck -fn "$target" > /dev/null 2>&1
-  write_env "$ENVFILE" "$here" "$other"
   echo 100
 }
 
@@ -132,5 +132,9 @@ case "${1:-}" in
   env) write_env "$2" "$3" "$4" ;;
   where) locate; echo "$here $(value slot "$ENVFILE") $(value try "$ENVFILE")" ;;
   stage) stage "$2" ;;
-  *) sed -n '3,7p' "$0"; exit 2 ;;
+  try)
+    locate
+    [ "$(value slot "$ENVFILE")" = "$here" ] || die "剛更新的版本還在確認中，請幾分鐘後再試。"
+    write_env "$ENVFILE" "$here" "$other" ;;
+  *) sed -n '3,8p' "$0"; exit 2 ;;
 esac

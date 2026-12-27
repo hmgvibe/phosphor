@@ -159,20 +159,37 @@ UPDATE_FILE = os.path.join(CONF, "update")   # 內容是 off 就不自動更新
 CAMERA_FIRMWARE = "/usr/lib/firmware/intel/ipu/ipu4p_fw.bin"
 
 
-def update_text(line, failed=""):
+UPDATE_STATE = "/var/lib/surface/update-"     # 後面接 ready、done、failed，內容是版本
+UPDATE_SEEN = os.path.join(CONF, "update-seen")   # 使用者按過「知道了」的訊息
+
+
+def update_notice(ready, done, failed, seen):
+    """主畫面上方的更新提示，回傳 (種類, 文字)；沒有要說的就是空的。"""
+    if ready:
+        return "ready", f"版本 {ready} 已準備好"
+    if failed and seen != "failed " + failed:
+        return "failed", f"版本 {failed} 無法啟動，已回到原本的版本"
+    if done and not failed and seen != "done " + done:
+        return "done", f"已更新到版本 {done}"
+    return "", ""
+
+
+def update_text(line, failed="", ready=""):
     """更新狀態檔的一行 JSON，回傳 (狀態, 給使用者看的文字)。"""
     try:
         got = json.loads(line)
         state, version = got["state"], got["version"]
         done = f"（{got['progress']:.0%}）"
     except (ValueError, KeyError, TypeError):
+        if ready:   # 重新開機後狀態檔會消失，但準備好的更新還在
+            return "ready", f"版本 {ready} 已準備好，按「重新開機並更新」套用。"
         return "", f"版本 {failed} 無法正常啟動，已自動回到這一版。" if failed else ""
     return state, {
         "checking": "正在檢查更新…",
         "current": "已經是最新版。",
         "downloading": f"正在下載版本 {version}{done}",
         "preparing": f"正在準備版本 {version}{done}",
-        "ready": f"版本 {version} 已準備好，重新開機後套用。",
+        "ready": f"版本 {version} 已準備好，按「重新開機並更新」套用。",
         "error": got.get("text") or "更新時發生錯誤。",
     }.get(state, "")
 
@@ -468,6 +485,9 @@ button.option { min-height: 132px; padding: 0 40px; border-radius: 24px; font-si
 button.danger:disabled { background: #2a2226; color: #6b7885; }
 progressbar trough { min-height: 24px; border-radius: 12px; background: #232a32; border: none; }
 progressbar progress { min-height: 24px; border-radius: 12px; background: #2f6fde; border: none; }
+.notice { background: #1c2c47; border-radius: 28px; padding: 12px 12px 12px 36px; }
+.notice .state { color: #e8ecf0; }
+.notice button { min-height: 84px; }
 button.option:checked, button.found { background: #1c2c47; border-color: #2f6fde; }
 .option .note { font-size: 34px; color: #9aa7b4; }
 button.go { min-height: 172px; border-radius: 28px; font-size: 56px; font-weight: 500; }
@@ -548,6 +568,7 @@ def main():
             self.auto = Auto()
             self.beat = 0
             self.popup = False
+            self.noticed = None      # 目前顯示的更新提示
             self.installing = False  # 安裝中不熄屏、不連線、不能返回
             self.idle_since = None
             self.probing = False
@@ -690,8 +711,7 @@ def main():
                     live["wifi"].set_label(wifi)
                     live["power"].set_label(battery)
                     live["camera"].set_label(camera_text())
-                    if update_text(read_line(UPDATE_STATUS))[0] == "ready":
-                        live["check"].set_label("更新已準備好")
+                    self.show_notice()
                 self.background(work, done)
             return True
 
@@ -716,7 +736,11 @@ def main():
             panel, primary = self.connect_panel(live)
             middle = box(False, gap=96, vexpand=True)
             middle.append(left)
-            middle.append(panel)
+            right = Gtk.Overlay(child=panel)   # 更新提示疊在面板上方的空白處，不會推動版面
+            live["notice"] = box(False, valign=Gtk.Align.START, visible=False)
+            live["notice"].add_css_class("notice")
+            right.add_overlay(live["notice"])
+            middle.append(right)
             page.append(middle)
 
             tiles = box(False, gap=28, homogeneous=True, margin_start=EDGE)
@@ -742,7 +766,39 @@ def main():
             self.win.set_focus(primary)
             self.show_clock()
             self.show_host()
+            self.show_notice()
             self.poll()
+
+        def show_notice(self):
+            """更新準備好、完成或失敗時，在主畫面說明。"""
+            area = self.live["notice"]
+            versions = {k: read_line(UPDATE_STATE + k) for k in ("ready", "done", "failed")}
+            kind, text = update_notice(*versions.values(), read_line(UPDATE_SEEN))
+            if self.noticed == (area, text):
+                return
+            self.noticed = (area, text)
+            while area.get_first_child():
+                area.remove(area.get_first_child())
+            area.set_visible(bool(kind))
+            if not kind:
+                return
+            words = label(text, "state", xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            area.append(words)
+            if kind == "ready":
+                area.append(button("重新開機並更新", lambda: self.apply_update(words), "main"))
+            else:
+                def seen():
+                    write_line(UPDATE_SEEN, f"{kind} {versions[kind]}")
+                    self.show_notice()
+                area.append(button("知道了", seen))
+
+        def apply_update(self, words):
+            words.set_label("正在重新開機…")
+
+            def done(result):
+                if not result[0]:
+                    words.set_label(update_text(read_line(UPDATE_STATUS))[1] or "無法更新，請稍後再試。")
+            self.background(lambda: run(["systemctl", "--no-ask-password", "start", "surface-update-apply.service"]), done)
 
         def connect_panel(self, live):
             panel = box(gap=28, valign=Gtk.Align.CENTER)
@@ -988,14 +1044,15 @@ def main():
                 start = lambda: self.background(
                     lambda: run(["systemctl", "--no-ask-password", "start", "surface-update.service"], timeout=None), lambda _: None)
                 action = button("檢查更新", start)
-                restart = button("重新開機並更新", lambda: self.background(lambda: run(["systemctl", "reboot"]), lambda _: None), "main")
+                restart = button("重新開機並更新", lambda: self.apply_update(info), "main")
                 row.append(action)
                 row.append(restart)
 
                 def show():
                     if not row.get_root():
                         return False
-                    state, text = update_text(read_line(UPDATE_STATUS), read_line("/var/lib/surface/update-failed"))
+                    state, text = update_text(read_line(UPDATE_STATUS), read_line(UPDATE_STATE + "failed"),
+                                              read_line(UPDATE_STATE + "ready"))
                     info.set_label(version + ("　" + text if text else ""))
                     action.set_sensitive(state not in ("checking", "downloading", "preparing"))
                     restart.set_visible(state == "ready")

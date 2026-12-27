@@ -149,8 +149,13 @@ get() {
   echo "update_$1 $(cat /run/surface-update/status)"
   journalctl -u surface-update.service --no-pager -n 5
 }
+apply() { sync; runuser -u display -- systemctl --no-ask-password start surface-update-apply.service; }
 case $((now - v)) in
-  0) sleep 5; echo keep-me > /home/display/.config/surface-display/marker; echo mid=$(cat /etc/machine-id); get good; sync; systemctl reboot ;;
+  0) if [ -e /var/lib/surface/update-ready ]; then   # 沒有按更新，平常重新開機要維持原本的版本
+       echo "still_old ready=$(( $(cat /var/lib/surface/update-ready) - v ))"
+       echo NOTICE-READY; sleep 25; apply; exit
+     fi
+     sleep 5; echo keep-me > /home/display/.config/surface-display/marker; echo mid=$(cat /etc/machine-id); get good; sync; systemctl reboot ;;
   1) if [ -e /var/lib/surface/update-pending ] || [ -e /var/lib/surface/update-failed ]; then
        for i in $(seq 1 20); do [ -e /var/lib/surface/update-failed ] && break; sleep 1; done
        echo "rolled_back failed=$(( $(cat /var/lib/surface/update-failed) - v )) slot=$(/usr/local/sbin/surface-slot where)"
@@ -158,8 +163,9 @@ case $((now - v)) in
      else
        echo mid=$(cat /etc/machine-id); echo "marker=$(cat /home/display/.config/surface-display/marker)"
        for i in $(seq 1 120); do [ "$(/usr/local/sbin/surface-slot where)" = "b b " ] && break; sleep 1; done
-       echo "confirmed=$(/usr/local/sbin/surface-slot where)"
-       get bad; sync; systemctl reboot
+       sleep 2; echo "confirmed=$(/usr/local/sbin/surface-slot where)"
+       echo "done=$(( $(cat /var/lib/surface/update-done) - v ))"
+       get bad; apply
      fi ;;
   2) echo "bad version is running" ;;
 esac
@@ -168,13 +174,14 @@ EOF
 drop=$(printf '[Service]\nEnvironment=PHOSPHOR_TRIAL_LIMIT=100\n' | base64 -w0)
 NIC=user
 boot "$OUT/update.txt" "$W/third.sh" -smbios "type=11,value=io.systemd.credential.binary:systemd.unit-dropin.surface-update-confirm.service=$drop"
+if wait_for "$OUT/update.txt" NOTICE-READY 300; then sleep 18; keys shot:notice || true; fi
 wait_for "$OUT/update.txt" UPDATE-END 720 || true
 kill "$QPID" 2>/dev/null || true; wait "$QPID" 2>/dev/null || true
 QPID=
-tr -d '\r' < "$OUT/update.txt" | grep -aE '^(BOOT|update_|mid=|marker=|confirmed=|rolled_back|bad version|UPDATE)|surface-update' || true
+tr -d '\r' < "$OUT/update.txt" | grep -aE '^(BOOT|update_|mid=|marker=|confirmed=|rolled_back|still_old|done=|bad version|UPDATE)|surface-update' || true
 [ "$(tr -d '\r' < "$OUT/update.txt" | grep -a '^mid=' | sort -u | wc -l)" = 1 ] || { echo "沒有通過：更新後 machine-id 改變" >&2; badid=1; }
 
-for n in check install1 install2 install3 install4 install5 installed; do
+for n in check install1 install2 install3 install4 install5 installed notice; do
   if [ -s "$W/$n.ppm" ]; then pnmtopng "$W/$n.ppm" > "$OUT/$n.png"; fi
 done
 
@@ -199,6 +206,8 @@ check installed 'slot=a a'
 [ -z "${badid:-}" ] || bad=1
 check update 'BOOT version=0 root=/dev/nvme0n1p2 slot=a a'
 check update 'update_good .*"ready"'
+check update 'still_old ready=1'
+check update 'done=1'
 check update 'BOOT version=1 root=/dev/nvme0n1p3 slot=b a'
 check update 'marker=keep-me'
 check update 'confirmed=b b'

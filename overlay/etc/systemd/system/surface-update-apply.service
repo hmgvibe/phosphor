@@ -1,0 +1,7 @@
+[Unit]
+Description=重新開機並試用準備好的更新（使用者按下按鈕）
+ConditionPathExists=/etc/phosphor-installed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/surface-update apply
