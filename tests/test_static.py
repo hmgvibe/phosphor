@@ -599,6 +599,27 @@ echo "$*"
                 self.assertGreaterEqual(low, 1000)
 
 
+class Session(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "需要 bash")
+    def test_moonlight_environment(self):
+        """不管從哪裡打開，Moonlight 的介面都要放大，而且不出聲。"""
+        script = (OVERLAY / "usr/local/bin/surface-session").as_posix()
+        for action in ("open", "pair", "stream full444"):
+            with self.subTest(action), tempfile.TemporaryDirectory() as d:
+                d = pathlib.Path(d)
+                (d / "surface-display").mkdir()
+                (d / "surface-display/host").write_text("my-pc\n", encoding="utf-8", newline="\n")
+                for name, text in (("moonlight", 'echo "$QT_SCALE_FACTOR $SDL_AUDIODRIVER $*"'), ("pgrep", "exit 1"), ("swaymsg", "exit 0")):
+                    (d / name).write_text("#!/bin/sh\n" + text + "\n", encoding="utf-8", newline="\n")
+                    (d / name).chmod(0o755)
+                subprocess.run(["bash", "-c", 'cd "$1"; export PATH="$PWD:$PATH" XDG_CONFIG_HOME=. XDG_RUNTIME_DIR=. XDG_STATE_HOME=. '
+                                'MOONLIGHT="$PWD/moonlight"; unset QT_SCALE_FACTOR; sh "$2" $3', "_", d.as_posix(), script, action], check=True)
+                log = (d / "moonlight.log").read_text(encoding="utf-8")
+                self.assertTrue(log.startswith("2 dummy "), log)
+                if action.startswith("stream"):
+                    self.assertIn("--resolution 2736x1824", log)
+
+
 class Grub(unittest.TestCase):
     def test_order(self):
         with tempfile.TemporaryDirectory() as d:

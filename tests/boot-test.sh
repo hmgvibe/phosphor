@@ -96,7 +96,7 @@ for cmd, wait in ((f"screendump {sys.argv[2]}/first.ppm", 2), (f"screendump {sys
     s.sendall((cmd + "\n").encode()); time.sleep(wait)
 EOF
 # 等第二段測完；看到 AUTO-KEY 就按一個鍵，模擬有人碰了一下
-key=; enter=; toast=
+key=; enter=; toast=; menu=
 for i in $(seq 1 180); do
   sleep 2
   if [ "$i" -gt 60 ] && ! grep -q AUTO-BEGIN "$OUT/serial.txt"; then echo "第二段測試沒有開始"; break; fi
@@ -112,6 +112,10 @@ for i in $(seq 1 180); do
     toast=1
     python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5); s.sendall(f"screendump {sys.argv[2]}/toast.ppm\n".encode()); time.sleep(2)' "$W/mon" "$W" || true
   fi
+  if [ -z "$menu" ] && grep -q MOONLIGHT-SHOT "$OUT/serial.txt"; then
+    menu=1
+    python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5); s.sendall(f"screendump {sys.argv[2]}/moonlight.ppm\n".encode()); time.sleep(2)' "$W/mon" "$W" || true
+  fi
   if grep -q AUTO-END "$OUT/serial.txt"; then break; fi
   kill -0 "$QPID" 2>/dev/null || break
 done
@@ -123,7 +127,7 @@ ffprobe -v error -count_frames -show_entries stream=codec_name,width,height,nb_r
 echo "鏡頭串流：$(cat "$W/camera.txt")，錯誤 $(wc -l < "$W/camera.err") 行"; head -5 "$W/camera.err"
 ffmpeg -v error -i "$W/camera.mp4" -frames:v 1 -y "$OUT/camera.png" || true
 tr -d '\r' < "$OUT/serial.txt" | sed -n '/AUTO-BEGIN/,/AUTO-END/p'
-for n in splash splash-dirty splash-gap first home host back wifi power find toast; do
+for n in splash splash-dirty splash-gap first home host back wifi power find toast moonlight; do
   if [ -s "$W/$n.ppm" ]; then pnmtopng "$W/$n.ppm" > "$OUT/$n.png"; fi
 done
 
@@ -161,6 +165,8 @@ grep -q "rtsp://.*:8554/camera" "$W/onvif.xml" || { echo "沒有通過：ONVIF �
 for t in find find_name connect offline close blank wake blank2 resume; do check "auto_$t=ok"; done
 for t in battery charging brightness brightness_gone; do check "toast_$t=ok"; done
 check 'brightness_saved=ok'
+check 'moonlight_window=ok'
+check 'moonlight_scale=2$'
 check 'NetworkManager=active'
 check 'nftables=active'
 # 畫面要是正確大小、底色鋪滿，而且看得到藍色主按鈕

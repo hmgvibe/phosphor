@@ -10,6 +10,8 @@ BACK="$RUN/surface-back-to-gui"  # 存在：這次串流結束後要打開 Moonl
 MOONLIGHT=${MOONLIGHT:-/opt/moonlight/AppRun}
 # 聲音只從主電腦出：Moonlight 沒有關閉聲音的選項，所以用 SDL 的無聲輸出（SDL2、SDL3 的變數名稱不同）
 export SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy
+# 介面放大兩倍，手指才好點。只影響 Moonlight 的選單；串流畫面由 SDL 顯示，仍是原解析度
+export QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-2}"
 mkdir -p "$CONF" "$(dirname "$LOG")"
 
 front() { swaymsg -q 'workspace number 1; [app_id="tw.surface.display"] focus' || true; }
