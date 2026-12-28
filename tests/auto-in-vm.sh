@@ -111,3 +111,7 @@ sleep 8; echo MOONLIGHT-SHOT; sleep 6
 tail -n 15 /home/display/.local/state/sway.log
 dmesg | grep -iE "out of memory|oom-kill" | tail -n 5
 echo AUTO-END
+# 最後測低電量自動關機；先等 boot-test.sh 從外面測完鏡頭
+sleep 40
+echo 3 > $F/power/BAT1/capacity; echo Discharging > $F/power/BAT1/status
+echo BATTERY-LOW; sleep 300

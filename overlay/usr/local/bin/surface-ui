@@ -229,6 +229,16 @@ def disk_state(line):
         return "", "給主電腦存檔", ""
 
 
+def disk_busy(line):
+    """主電腦還開著資料碟裡的檔案時，回傳 (檔案數, 說明)；沒有就是 (0, "")。"""
+    try:
+        got = json.loads(line)
+        count, names = int(got["count"]), got["files"]
+        return (count, f"主電腦還在使用「{names[0]}」" + (f"等 {count} 個檔案" if count > 1 else "")) if count else (0, "")
+    except (ValueError, KeyError, TypeError, IndexError):
+        return 0, ""
+
+
 def own_address(host):
     """主電腦要用哪個位址連到這台 Surface。不會真的送出資料。"""
     for address in host_addresses(host)[:1] if host else []:
@@ -481,6 +491,13 @@ def read_battery(base=None):
         if level.isdigit():
             return int(level), read_line(os.path.join(path, "status"))
     return None
+
+
+SHUTDOWN_LEVEL, SHUTDOWN_WAIT = 3, 30   # 電量降到 3% 就自動關機；先提醒，30 秒後才關
+
+
+def battery_empty(battery):
+    return bool(battery) and battery[0] <= SHUTDOWN_LEVEL and battery[1] == "Discharging"
 
 
 def battery_text(battery):
@@ -784,6 +801,8 @@ def main():
             self.probing = False
             self.camera = None  # 鏡頭頁開著時的狀態
             self.alert = BatteryAlert()
+            self.empty = 0      # 連續幾次讀到電量耗盡
+            self.asked = 0      # 這個時間以前再按一次更新，就不再提醒檔案使用中
             self.floats = {}    # 浮在所有畫面上的提示：battery、brightness
 
         def do_activate(self):
@@ -854,10 +873,18 @@ def main():
             return False
 
         def check_battery(self):
-            if self.auto.blank:   # 熄屏時看不到，等喚醒再提醒
-                return
-
             def done(battery):
+                if battery_empty(battery) and not self.installing:
+                    self.empty += 1
+                    if self.empty == 2:   # 連續兩次才算，避免電池偶爾回報錯誤
+                        self.last_call(battery[0])
+                    if self.empty >= 2:
+                        return
+                elif self.empty:
+                    self.empty = 0
+                    self.float_off("battery")
+                if self.auto.blank:   # 熄屏時看不到，等喚醒再提醒
+                    return
                 level = self.alert.step(battery)
                 if level == "hide":
                     self.float_off("battery")
@@ -871,6 +898,22 @@ def main():
                     row.append(button("知道了", lambda: self.float_off("battery")))
                     self.float_on("battery", row, 0 if urgent else 12)
             self.background(read_battery, done)
+
+        def last_call(self, level):
+            """快沒電了：說明後正常關機，資料碟才來得及寫完。期間接上電源就取消。熄屏時也會關機。"""
+            row = box()
+            row.add_css_class("toast")
+            row.add_css_class("urgent")
+            row.append(label(f"電量只剩 {level}%，{SHUTDOWN_WAIT} 秒後自動關機。接上電源可取消"))
+            self.float_on("battery", row, 0)
+
+            def off(battery):
+                self.empty = 0   # 關機失敗的話，之後會再試
+                if battery_empty(battery):
+                    self.background(lambda: run(["systemctl", "poweroff"]), lambda _: None)
+                else:
+                    self.float_off("battery")
+            GLib.timeout_add(SHUTDOWN_WAIT * 1000, lambda: (self.background(read_battery, off), False)[1])
 
         def show_brightness(self):
             level = brightness_percent(read_line(BRIGHTNESS_FILE))
@@ -1080,6 +1123,11 @@ def main():
                 area.append(button("知道了", seen))
 
         def apply_update(self, words):
+            count, _ = disk_busy(read_line(DISK_STATUS))
+            if count and time.monotonic() > self.asked:
+                self.asked = time.monotonic() + 10
+                words.set_label(f"主電腦還開著 {count} 個檔案，再按一次更新")
+                return
             words.set_label("正在重新開機…")
 
             def done(result):
@@ -1365,7 +1413,8 @@ def main():
                         return False
                     state, text = update_text(read_line(UPDATE_STATUS), read_line(UPDATE_STATE + "failed"),
                                               read_line(UPDATE_STATE + "ready"))
-                    info.set_label(version + ("　" + text if text else ""))
+                    if time.monotonic() > self.asked:   # 不要蓋掉「檔案使用中」的提醒
+                        info.set_label(version + ("　" + text if text else ""))
                     action.set_sensitive(state not in ("checking", "downloading", "preparing"))
                     restart.set_visible(state == "ready")
                     return True
@@ -1722,16 +1771,25 @@ def main():
                 home.remove_overlay(shade)
 
             def leave(verb, text):
+                busy = disk_busy(read_line(DISK_STATUS))[1]
+                if busy and not note.get_label():   # 第一次按只提醒，再按一次才執行
+                    note.set_label(busy + "。請先在主電腦存檔並關閉，沒存完的內容可能會遺失。")
+                    note.set_visible(True)
+                    buttons[0].set_label("仍要關機")
+                    buttons[1].set_label("仍要重新開機")
+                    self.win.set_focus(cancel)
+                    return
                 for b in buttons:
                     b.set_sensitive(False)
                 title.set_label(text)
                 self.background(lambda: run(["systemctl", verb]), lambda r: None if r[0] else close())
 
             title = label("電源", "title", xalign=0)
+            note = label("", "warn", wrap=True, xalign=0, max_width_chars=20, visible=False)
             cancel = button("取消", close, "choice")
             buttons = [button("關機", lambda: leave("poweroff", "正在關機…"), "choice", "danger"),
                        button("重新開機", lambda: leave("reboot", "正在重新開機…"), "choice"), cancel]
-            for w in (title, *buttons):
+            for w in (title, note, *buttons):
                 card.append(w)
             tap = Gtk.GestureClick()
             tap.connect("released", lambda *_: close())

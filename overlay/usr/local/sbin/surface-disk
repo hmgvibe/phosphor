@@ -14,6 +14,7 @@ FILES = MOUNT + "/files"          # 分享的是子資料夾，才不會看到 l
 RUN = "/run/surface-disk"
 ERROR = "/run/surface-disk-error"  # 建立失敗的原因，給主畫面顯示
 BLOCK = "/sys/class/block"
+OPENED = "/proc/fs/ksmbd/files"
 BEFORE = "/var/lib/surface/partitions-before"
 LINUX = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
 MIB = 1 << 20
@@ -28,6 +29,8 @@ server signing = mandatory
 map to guest = never
 restrict anonymous = 2
 max connections = 16
+durable handles = yes
+smb2 leases = yes
 [{SHARE}]
 path = {FILES}
 read only = no
@@ -155,6 +158,32 @@ def status(**what):
     write(RUN + "/status", json.dumps(what, ensure_ascii=False) + "\n")
 
 
+def open_files(text):
+    """核心列出的開啟中檔案，回傳 (檔名清單, 有沒有要寫入的)。資料夾視窗和只看屬性的不算。"""
+    names, writing = [], False
+    for block in text.split("\n\n"):
+        got = dict(line.split(":\t", 1) for line in block.splitlines() if ":\t" in line)
+        try:
+            access, options = int(got["desired_access"], 16), int(got["create_options"], 16)
+            flags, name = got["flags"].split(","), got["name"]
+        except (KeyError, ValueError):
+            continue
+        if options & 1 or "attrib-only" in flags or not access & 0xD0000007:   # 1：資料夾
+            continue
+        writing = writing or bool(access & 0x50000006)
+        if name not in names:
+            names.append(name)
+    return names, writing
+
+
+def opened():
+    try:
+        with open(OPENED, encoding="utf-8", errors="replace") as f:
+            return open_files(f.read())
+    except OSError:
+        return [], False
+
+
 def serve():
     _, data, _, _ = layout()
     if not data:
@@ -196,9 +225,12 @@ def serve():
                     firewall(found)
                     allowed = found
                 host = now
+            names, writing = opened()
             use = shutil.disk_usage(MOUNT)
-            status(state="on", free=use.free, total=use.total)
-            time.sleep(5)
+            status(state="on", free=use.free, total=use.total, files=names[:3], count=len(names))
+            if writing:
+                os.sync()   # 突然斷電時，最多只少掉最後幾秒
+            time.sleep(3)
         raise Problem("分享服務停止了。")
     except Problem as e:
         status(state="error", text=str(e))
@@ -212,7 +244,12 @@ def serve():
                 server.wait(8)
             except subprocess.TimeoutExpired:
                 server.kill()
-        sh("umount", MOUNT, check=False)
+        os.sync()
+        for _ in range(8):   # 剛停止時檔案可能還沒全部放開
+            sh("umount", MOUNT, check=False)
+            if not os.path.ismount(MOUNT):
+                break
+            time.sleep(1)
 
 
 def main(mode):

@@ -260,6 +260,31 @@ class Disk(unittest.TestCase):
         self.assertEqual(ui.disk_state('{"state": "error", "text": "壞了"}'), ("error", "有問題", "壞了"))
         self.assertEqual(ui.disk_state("")[0], "")
 
+    def test_open_files(self):
+        """格式照核心 7.3.10 的 fs/smb/server/vfs_cache.c。"""
+        entry = "tree_id:\t0x1\nstate:\tinited\ncreate_options:\t0x{:08x}\ndesired_access:\t0x{:08x}\nflags:\t{}\nname:\t{}\n\n"
+        m = self.load()
+        read, write = entry.format(0x40, 0x120089, "none", "影片.mp4"), entry.format(0x40, 0x12019f, "durable", "報告: a.docx")
+        folder, look = entry.format(0x21, 0x100081, "none", "files"), entry.format(0, 0x80, "attrib-only", "x")
+        self.assertEqual(m.open_files(""), ([], False))
+        self.assertEqual(m.open_files(folder + look), ([], False))
+        self.assertEqual(m.open_files(read + read + folder), (["影片.mp4"], False))
+        self.assertEqual(m.open_files(read + write), (["影片.mp4", "報告: a.docx"], True))
+        self.assertIn("durable handles = yes", m.CONFIG)
+
+    def test_busy(self):
+        busy = load_ui().disk_busy
+        self.assertEqual(busy(""), (0, ""))
+        self.assertEqual(busy('{"state": "on", "files": [], "count": 0}'), (0, ""))
+        self.assertEqual(busy('{"files": ["a"], "count": 1}'), (1, "主電腦還在使用「a」"))
+        self.assertEqual(busy('{"files": ["a", "b"], "count": 4}'), (4, "主電腦還在使用「a」等 4 個檔案"))
+
+    def test_battery_empty(self):
+        empty = load_ui().battery_empty
+        self.assertTrue(empty((3, "Discharging")))
+        for case in (None, (4, "Discharging"), (3, "Charging"), (1, "Not charging")):
+            self.assertFalse(empty(case))
+
     def test_layout_is_8gb(self):
         """系統固定占 8 GB，其餘都給資料碟。"""
         text = (OVERLAY / "usr/local/sbin/surface-install").read_text(encoding="utf-8")

@@ -10,7 +10,7 @@ mkdir -p "$OUT"
 W=$(mktemp -d /var/tmp/install-test.XXXXXX)
 QPID=''
 WEB=''
-cleanup() { for p in $QPID $WEB; do kill "$p" 2>/dev/null || true; done; rm -rf "$W"; }
+cleanup() { umount -l "$W/mnt" 2>/dev/null || true; for p in $QPID $WEB; do kill "$p" 2>/dev/null || true; done; rm -rf "$W"; }
 trap cleanup EXIT
 cp --sparse=always "$IMG" "$W/usb.img"
 truncate -s 8G "$W/usb.img"
@@ -174,7 +174,13 @@ case $((now - v)) in
        echo NOTICE-READY; sleep 25; apply; exit
      fi
      sleep 5; echo 10.0.2.2 > /home/display/.config/surface-display/host; chown display: /home/display/.config/surface-display/host
-     share DISK-READY; for i in $(seq 1 90); do [ -e /srv/surface/files/finished ] && break; sleep 1; done
+     share DISK-READY; for i in $(seq 1 200); do
+       [ -e /srv/surface/files/finished ] && break
+       grep -q '^flags:.*durable' /proc/fs/ksmbd/files && durable=ok; grep -q resume.bin /run/surface-disk/status && busy=ok
+       sleep 1
+     done
+     echo "disk_durable=${durable:-fail}"; echo "disk_busy=${busy:-fail}"
+     echo "disk_resumed=$(sha256sum < /srv/surface/files/resume.bin | cut -c1-64)"
      ls -ln /srv/surface/files; journalctl -u surface-disk.service --no-pager -n 15
      echo keep-me > /home/display/.config/surface-display/marker; echo mid=$(cat /etc/machine-id); get good; sync; systemctl reboot ;;
   1) if [ -e /var/lib/surface/update-pending ] || [ -e /var/lib/surface/update-failed ]; then
@@ -207,6 +213,8 @@ if wait_for "$OUT/update.txt" DISK-READY 240; then
     smb wrong-wrong-wron 'ls' && echo wrong_password=fail || echo wrong_password=refused
     smb '' 'ls' && echo no_password=fail || echo no_password=refused
     smb "$pw" "lcd $W; put test.bin; mkdir 資料夾; get test.bin back.bin; ls" && cmp "$W/test.bin" "$W/back.bin" && echo transfer=ok || echo transfer=fail
+    # 寫到一半切斷連線 6 秒，再接著寫完：檔案內容要完整
+    timeout 100 python3 "$(dirname "$0")/resume-test.py" "$pw" "$W/mnt" "$W/test.bin" && echo resume=ok || echo resume=fail
     smb "$pw" "lcd $W; put vars.fd finished" > /dev/null || true
   } > "$OUT/disk.txt" 2>&1
   cat "$OUT/disk.txt"
@@ -244,8 +252,11 @@ check installed 'slot=a a'
 check installed 'sizes=.*phosphor-esp:512 phosphor-a:3840 phosphor-b:3840 phosphor-data:1[0-9]{4} '
 for t in disk_installed unmount create others_same disk_created; do check installed "$t=ok"; done
 check installed 'create_again=refused'
-for t in wrong_password=refused no_password=refused transfer=ok; do check disk "$t"; done
+for t in wrong_password=refused no_password=refused transfer=ok resume=ok; do check disk "$t"; done
 check update 'disk_clients=.*10.0.2.2'
+check update 'disk_durable=ok'
+check update 'disk_busy=ok'
+check update "disk_resumed=$(sha256sum < "$W/test.bin" | cut -c1-64)"
 check update "disk_kept=$(sha256sum < "$W/test.bin" | cut -c1-64)"
 check update 'BOOT version=0 root=/dev/nvme0n1p2 slot=a a'
 check update 'update_good .*"ready"'

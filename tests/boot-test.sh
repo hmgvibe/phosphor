@@ -126,6 +126,12 @@ timeout 60 ffmpeg -hide_banner -loglevel error -rtsp_transport tcp -i rtsp://127
 ffprobe -v error -count_frames -show_entries stream=codec_name,width,height,nb_read_frames -of csv=p=0 "$W/camera.mp4" > "$W/camera.txt" 2> "$W/camera.err" || true
 echo "鏡頭串流：$(cat "$W/camera.txt")，錯誤 $(wc -l < "$W/camera.err") 行"; head -5 "$W/camera.err"
 ffmpeg -v error -i "$W/camera.mp4" -frames:v 1 -y "$OUT/camera.png" || true
+poweroff=fail   # 電量 3%：約 1 分鐘後要自己正常關機
+for _ in $(seq 1 100); do
+  kill -0 "$QPID" 2>/dev/null || { grep -q BATTERY-LOW "$OUT/serial.txt" && poweroff=ok; break; }
+  sleep 2
+done
+echo "低電量自動關機：$poweroff"
 tr -d '\r' < "$OUT/serial.txt" | sed -n '/AUTO-BEGIN/,/AUTO-END/p'
 for n in splash splash-dirty splash-gap first home host back wifi power find toast moonlight; do
   if [ -s "$W/$n.ppm" ]; then pnmtopng "$W/$n.ppm" > "$OUT/$n.png"; fi
@@ -166,6 +172,7 @@ for t in find find_name connect offline close blank wake blank2 resume; do check
 for t in battery charging brightness brightness_gone; do check "toast_$t=ok"; done
 check 'brightness_saved=ok'
 check 'moonlight_window=ok'
+[ $poweroff = ok ] || { echo '沒有通過：低電量自動關機' >&2; bad=1; }
 check 'moonlight_scale=2$'
 check 'NetworkManager=active'
 check 'nftables=active'
