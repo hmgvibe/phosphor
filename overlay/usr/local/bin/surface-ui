@@ -805,7 +805,7 @@ def main():
         def __init__(self):
             super().__init__(application_id="tw.surface.display", flags=Gio.ApplicationFlags.FLAGS_NONE)
             self.live = None  # 主畫面上會更新的文字；不在主畫面時是 None
-            self.up = self.home      # 子頁面的「返回」回到哪裡：主畫面或設定頁
+            self.up = self.home      # 子頁面的「返回」回到哪裡：主畫面或菜單
             self.wifi_now = "正在確認…"
             self.busy = 0     # 正在執行的連線數；串流時不檢查狀態
             self.kind = None  # 最近一次連線的種類：stream、open、pair
@@ -1067,7 +1067,7 @@ def main():
                 self.background(work, done)
             return True
 
-        # 主畫面：左邊是狀態和時鐘，右邊整面是連線區；其餘功能都在設定頁
+        # 主畫面：左邊是狀態和時鐘，右邊整面是連線區；其餘功能都在菜單
         def home(self):
             self.stop_camera()
             self.up = self.home
@@ -1149,7 +1149,7 @@ def main():
             auto.append(label("主電腦一開機就自動亮屏並連線", "state", xalign=0, hexpand=True))
             auto.append(switch("自動連線", read_line(AUTO_FILE) != "off",
                                lambda on: write_line(AUTO_FILE, "on" if on else "off")))
-            self.page("設定", grid, auto, back=self.home)
+            self.page("菜單", grid, auto, back=self.home)
             items[0].grab_focus()
 
         def show_notice(self):
@@ -1193,7 +1193,7 @@ def main():
             side.add_css_class("side")
             side.set_size_request(1000, -1)
             icons = box(False, gap=24, halign=Gtk.Align.END)
-            for name, art, action in (("設定", "settings.png", self.settings_page), ("電源", "power.png", self.power_popup)):
+            for name, art, action in (("菜單", "settings.png", self.settings_page), ("電源", "power.png", self.power_popup)):
                 b = button("", action, "icon")
                 b.set_tooltip_text(name)
                 picture = Gtk.Picture.new_for_filename(ART + art)

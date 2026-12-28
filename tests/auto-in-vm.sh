@@ -99,14 +99,14 @@ rm -f $F/cut; host
 want resume "start stream,error-dialog,screen-off,screen-on,screen-off,screen-on,start stream" 30
 # 打開真正的 Moonlight，確認介面有放大；boot-test.sh 看到 MOONLIGHT-SHOT 就截圖
 echo off > $C/auto; kill $H; pkill -KILL -x moonlight; sleep 3; umount /opt/moonlight/AppRun
-SOCK=$(ls /run/user/$(id -u display)/sway-ipc.*.sock | head -1)
+SOCK=$(ls /run/user/"$(id -u display)"/sway-ipc.*.sock | head -1)
 as env SWAYSOCK="$SOCK" DISPLAY=:0 surface-session open > /dev/null 2>&1 &
 i=0; while [ $i -lt 40 ]; do
   as env SWAYSOCK="$SOCK" swaymsg -r -t get_tree | grep -qi '"class": "[^"]*moonlight' && break
   sleep 1; i=$((i + 1))
 done
 [ $i -lt 40 ] && echo moonlight_window=ok || { echo moonlight_window=fail; tail -n 25 /home/display/.local/state/moonlight.log; }
-echo "moonlight_scale=$(tr '\0' '\n' < /proc/$(pgrep -x moonlight | head -1)/environ | sed -n 's/^QT_SCALE_FACTOR=//p')"
+echo "moonlight_scale=$(tr '\0' '\n' < "/proc/$(pgrep -x moonlight | head -1)/environ" | sed -n 's/^QT_SCALE_FACTOR=//p')"
 sleep 8; echo MOONLIGHT-SHOT; sleep 6
 tail -n 15 /home/display/.local/state/sway.log
 dmesg | grep -iE "out of memory|oom-kill" | tail -n 5
