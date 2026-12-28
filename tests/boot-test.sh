@@ -85,14 +85,16 @@ for _ in $(seq 1 90); do
   grep -q SMOKE-END "$OUT/serial.txt" 2>/dev/null && break
   kill -0 "$QPID" 2>/dev/null || break
 done
-# 主畫面 → Enter 進入「設定主電腦」→ 返回主畫面 → Wi-Fi 頁 → 返回 → 打開電源彈窗，各截一張
+# 主畫面 → Enter 進入「設定主電腦」→ 返回主畫面 → 設定頁 → Wi-Fi 頁 → 返回設定頁 → 返回主畫面 → 打開電源彈窗，各截一張
+# 從隨身碟開機時，主按鈕後面依序是鏡頭、設定、電源
 python3 - "$W/mon" "$W" <<'EOF' || true
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5)
 for cmd, wait in ((f"screendump {sys.argv[2]}/first.ppm", 2), (f"screendump {sys.argv[2]}/home.ppm", 3), ("sendkey ret", 3), (f"screendump {sys.argv[2]}/host.ppm", 3),
                   ("sendkey shift-tab", 1), ("sendkey ret", 3), (f"screendump {sys.argv[2]}/back.ppm", 3),
-                  ("sendkey tab", .4), ("sendkey ret", 6), (f"screendump {sys.argv[2]}/wifi.ppm", 3), ("sendkey shift-tab", 1), ("sendkey ret", 3),
-                  *[("sendkey tab", .4)] * 6, ("sendkey ret", 3), (f"screendump {sys.argv[2]}/power.ppm", 3), ("sendkey ret", 2)):
+                  *[("sendkey tab", .4)] * 2, ("sendkey ret", 3), (f"screendump {sys.argv[2]}/settings.ppm", 3),
+                  ("sendkey ret", 6), (f"screendump {sys.argv[2]}/wifi.ppm", 3), ("sendkey shift-tab", 1), ("sendkey ret", 3),
+                  ("sendkey shift-tab", 1), ("sendkey ret", 3), *[("sendkey tab", .4)] * 3, ("sendkey ret", 3), (f"screendump {sys.argv[2]}/power.ppm", 3), ("sendkey ret", 2)):
     s.sendall((cmd + "\n").encode()); time.sleep(wait)
 EOF
 # 等第二段測完；看到 AUTO-KEY 就按一個鍵，模擬有人碰了一下
@@ -133,7 +135,7 @@ for _ in $(seq 1 100); do
 done
 echo "低電量自動關機：$poweroff"
 tr -d '\r' < "$OUT/serial.txt" | sed -n '/AUTO-BEGIN/,/AUTO-END/p'
-for n in splash splash-dirty splash-gap first home host back wifi power find toast moonlight; do
+for n in splash splash-dirty splash-gap first home host back settings wifi power find toast moonlight; do
   if [ -s "$W/$n.ppm" ]; then pnmtopng "$W/$n.ppm" > "$OUT/$n.png"; fi
 done
 
