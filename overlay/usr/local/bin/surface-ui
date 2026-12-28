@@ -162,11 +162,14 @@ CAMERA_FIRMWARE = "/usr/lib/firmware/intel/ipu/ipu4p_fw.bin"
 
 
 UPDATE_STATE = "/var/lib/surface/update-"     # 後面接 ready、done、failed，內容是版本
+UPDATE_TRIAL = "/run/surface-update/trial"    # 剛更新、還在確認中的版本
 UPDATE_SEEN = os.path.join(CONF, "update-seen")   # 使用者按過「知道了」的訊息
 
 
-def update_notice(ready, done, failed, seen):
+def update_notice(ready, done, failed, seen, trial=""):
     """主畫面上方的更新提示，回傳 (種類, 文字)；沒有要說的就是空的。"""
+    if trial:
+        return "trial", f"已更新到版本 {trial}，正在確認運作正常…"
     if ready:
         return "ready", f"版本 {ready} 已準備好"
     if failed and seen != "failed " + failed:
@@ -574,7 +577,7 @@ button.danger:disabled { background: #2a2226; color: #6b7885; }
 progressbar trough { min-height: 24px; border-radius: 12px; background: #232a32; border: none; }
 progressbar progress { min-height: 24px; border-radius: 12px; background: #2f6fde; border: none; }
 .notice { background: #1c2c47; border-radius: 28px; padding: 12px 12px 12px 36px; }
-.notice .state { color: #e8ecf0; }
+.notice .state { color: #e8ecf0; min-height: 84px; }
 .notice button { min-height: 84px; }
 button.option:checked, button.found, button.now { background: #1c2c47; border-color: #2f6fde; }
 .option .note { font-size: 34px; color: #9aa7b4; }
@@ -934,6 +937,8 @@ def main():
             elif self.beat % 5 == 0:
                 self.watch()
             self.show_clock()
+            if self.live and self.beat % 3 == 0:
+                self.show_notice()
             return True
 
         def show_clock(self):
@@ -1021,7 +1026,7 @@ def main():
             """更新準備好、完成或失敗時，在主畫面說明。"""
             area = self.live["notice"]
             versions = {k: read_line(UPDATE_STATE + k) for k in ("ready", "done", "failed")}
-            kind, text = update_notice(*versions.values(), read_line(UPDATE_SEEN))
+            kind, text = update_notice(*versions.values(), read_line(UPDATE_SEEN), read_line(UPDATE_TRIAL))
             if self.noticed == (area, text):
                 return
             self.noticed = (area, text)
@@ -1034,7 +1039,7 @@ def main():
             area.append(words)
             if kind == "ready":
                 area.append(button("重新開機並更新", lambda: self.apply_update(words), "main"))
-            else:
+            elif kind != "trial":   # 確認中不必按任何東西，約 1 分鐘後會換成完成的說明
                 def seen():
                     write_line(UPDATE_SEEN, f"{kind} {versions[kind]}")
                     self.show_notice()

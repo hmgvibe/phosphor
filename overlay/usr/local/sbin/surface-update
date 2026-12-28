@@ -209,6 +209,7 @@ def confirm(limit=300, steady=60):
             remove(STATE + "/update-pending")
             print(f"版本 {failed} 無法正常啟動，已回到版本 {current()}")
         return
+    write(RUN + "/trial", str(current()))    # 主畫面馬上說明已更新，不必等確認完
     start = since = time.monotonic()
     seen = None
     while time.monotonic() - start < limit:
@@ -218,6 +219,7 @@ def confirm(limit=300, steady=60):
         elif time.monotonic() - since >= steady:
             subprocess.run([*SLOT, "env", "/boot/efi/EFI/phosphor/grubenv", here[0], ""], check=True)
             write(STATE + "/update-done", str(current()))
+            remove(RUN + "/trial")
             print(f"版本 {current()} 正常，設為預設")
             return
         time.sleep(2)

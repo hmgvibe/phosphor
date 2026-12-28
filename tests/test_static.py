@@ -265,8 +265,26 @@ class Update(unittest.TestCase):
         self.assertEqual(note("", "105", "", "done 105")[0], "")
         self.assertEqual(note("", "105", "106", "done 105")[0], "failed")
         self.assertEqual(note("", "105", "106", "failed 106")[0], "")
+        self.assertEqual(note("", "", "", "", "107"), ("trial", "已更新到版本 107，正在確認運作正常…"))
         for junk in ("[]", "3", "{}", '{"state": "ready"}'):
             self.assertEqual(ui.update_text(junk), ("", ""))
+
+    def test_confirm(self):
+        """試用新版時馬上留下記號給主畫面；確認正常才設為預設並清掉記號，不正常就重新開機。"""
+        for good in (True, False):
+            ran, seen, clock = [], [], [0]
+            self.m.STATE, self.m.RUN = self.dir + f"/state{good}", self.dir + f"/run{good}"
+            self.m.VERSION_FILE = self.dir + "/version"
+            self.m.write(self.m.VERSION_FILE, "107")
+            trial = lambda: self.m.read(self.m.RUN + "/trial")
+            self.m.subprocess = types.SimpleNamespace(
+                run=lambda a, **k: ran.append(a[1]) or types.SimpleNamespace(returncode=0, stdout="b a \n"))
+            self.m.healthy = lambda: seen.append(trial()) or ([["1"], ["2"]] if good else None)
+            self.m.time = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda n: clock.__setitem__(0, clock[0] + n))
+            self.m.confirm()
+            self.assertEqual(set(seen), {"107"})
+            self.assertEqual(ran, ["where", "env"] if good else ["where", "reboot"])
+            self.assertEqual((trial(), self.m.read(self.m.STATE + "/update-done")), ("", "107") if good else ("107", ""))
 
     def test_slot(self):
         """開機環境檔要剛好 1024 位元組，GRUB 才認得；兩個開機設定都要能選系統區。"""

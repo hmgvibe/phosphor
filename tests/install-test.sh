@@ -163,9 +163,10 @@ case $((now - v)) in
        echo UPDATE-END
      else
        echo mid=$(cat /etc/machine-id); echo "marker=$(cat /home/display/.config/surface-display/marker)"
+       sleep 2; echo "trial=$(( $(cat /run/surface-update/trial) - v ))"
        for i in $(seq 1 120); do [ "$(/usr/local/sbin/surface-slot where)" = "b b " ] && break; sleep 1; done
        sleep 2; echo "confirmed=$(/usr/local/sbin/surface-slot where)"
-       echo "done=$(( $(cat /var/lib/surface/update-done) - v ))"
+       echo "done=$(( $(cat /var/lib/surface/update-done) - v ))"; [ -e /run/surface-update/trial ] || echo trial_gone=ok
        get bad; apply
      fi ;;
   2) echo "bad version is running" ;;
@@ -179,7 +180,7 @@ if wait_for "$OUT/update.txt" NOTICE-READY 300; then sleep 18; keys shot:notice 
 wait_for "$OUT/update.txt" UPDATE-END 720 || true
 kill "$QPID" 2>/dev/null || true; wait "$QPID" 2>/dev/null || true
 QPID=
-tr -d '\r' < "$OUT/update.txt" | grep -aE '^(BOOT|update_|mid=|marker=|confirmed=|rolled_back|still_old|done=|bad version|UPDATE)|surface-update' || true
+tr -d '\r' < "$OUT/update.txt" | grep -aE '^(BOOT|update_|mid=|marker=|confirmed=|rolled_back|still_old|done=|trial|bad version|UPDATE)|surface-update' || true
 [ "$(tr -d '\r' < "$OUT/update.txt" | grep -a '^mid=' | sort -u | wc -l)" = 1 ] || { echo "沒有通過：更新後 machine-id 改變" >&2; badid=1; }
 
 for n in check install1 install2 install3 install4 install5 installed notice; do
@@ -209,6 +210,8 @@ check update 'BOOT version=0 root=/dev/nvme0n1p2 slot=a a'
 check update 'update_good .*"ready"'
 check update 'still_old ready=1'
 check update 'done=1'
+check update 'trial=1'
+check update 'trial_gone=ok'
 check update 'BOOT version=1 root=/dev/nvme0n1p3 slot=b a'
 check update 'marker=keep-me'
 check update 'confirmed=b b'
