@@ -58,6 +58,40 @@ class Splash(unittest.TestCase):
         for a, b in ("()", "{}"):
             self.assertEqual(script.count(a), script.count(b))
 
+    def handover(self, played):
+        # 假的 /proc 時鐘：每等一次就前進 0.1 秒
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            (d / "bin").mkdir()
+            (d / "7").mkdir()
+            put = lambda name, text: (d / name).write_text(text, encoding="utf-8", newline="\n")
+            put("ticks", str(played))
+            put("7/stat", "7 (plymouthd) S " + " ".join(["0"] * 18) + " 100 0 0\n")
+            tick = 'n=$(cat "$D/ticks"); echo "$(((n + 100) / 100)).$(printf %02d $(((n + 100) % 100))) 0" > "$D/uptime"'
+            put("bin/pgrep", "#!/bin/sh\n" + (tick + "; echo 7\n" if played is not None else "exit 1\n"))
+            put("bin/sleep", '#!/bin/sh\necho $(($(cat "$D/ticks") + 10)) > "$D/ticks"\n' + tick + "\n")
+            put("bin/plymouth", '#!/bin/sh\necho "$1 $(cat "$D/ticks")" >> "$D/log"\n')
+            for p in (d / "bin").iterdir():
+                p.chmod(0o755)
+            root = d.as_posix()
+            run = subprocess.run(["bash", "-c", 'D=$(cd "$1" && pwd); export D PROC=$D OUT=$D/out PATH="$D/bin:$PATH"; sh "$2"', "x", root,
+                                  (OVERLAY / "usr/local/sbin/phosphor-handover").as_posix()], capture_output=True, text=True, encoding="utf-8", timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return (d / "log").read_text().split() if (d / "log").exists() else None
+
+    def test_handover(self):
+        import re
+        need = int(re.search(r"^NEED=(\d+)", (OVERLAY / "usr/local/sbin/phosphor-handover").read_text(encoding="utf-8"), re.M)[1])
+        script = (self.THEME / "phosphor.script").read_text(encoding="utf-8")
+        count = int(re.search(r"^COUNT = (\d+);", script, re.M)[1])
+        start = int(re.search(r"letters\((\d+)\);", script)[1])
+        step, fade = map(int, re.search(r"t - from - i \* (\d+)\) / (\d+)", script).groups())
+        end = start + (count - 1) * step + fade          # 最後一個字母完全出現是第幾張
+        self.assertGreaterEqual(need, end * 2 + 50)      # 每張 0.02 秒，再留半秒
+        self.assertEqual(self.handover(170), ["deactivate", str(170 + -(-(need - 170) // 10) * 10)])   # 硬碟開機：等動畫播完
+        self.assertEqual(self.handover(1300), ["deactivate", "1300"])                                  # 隨身碟開機：早就播完，不多等
+        self.assertIsNone(self.handover(None))                                                         # 沒有動畫：直接繼續
+
     def test_watch(self):
         spec = importlib.util.spec_from_file_location("watch", ROOT / "tests/watch-splash.py")
         watch = importlib.util.module_from_spec(spec)

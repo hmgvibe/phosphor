@@ -1,0 +1,19 @@
+#!/bin/sh
+# 等開機動畫播完，再把螢幕讓給 Sway。
+# plymouth deactivate 會讓動畫停在當下那一張；從內建硬碟開機很快，不等的話名字還沒出來就停了。
+# 動畫長 2.48 秒（124 張，每秒 50 張），另外留時間給載入圖片和切換顯示驅動。
+NEED=310      # 從 plymouthd 啟動算起，單位 0.01 秒
+PROC=${PROC:-/proc} OUT=${OUT:-/run/phosphor-splash}
+age() { awk 'NR == FNR { up = $1; next } { printf "%d", int(up * 100 + 0.5) - $22 }' "$PROC/uptime" "$PROC/$1/stat" 2>/dev/null; }
+
+pid=$(pgrep -o -x plymouthd) || { echo "動畫沒有執行" > "$OUT"; exit 0; }
+first=$(age "$pid")
+now=$first i=0
+while [ -n "$now" ] && [ "$now" -lt "$NEED" ] && [ $i -lt 40 ]; do
+  sleep 0.1
+  i=$((i + 1))
+  now=$(age "$pid")
+done
+[ "${now:-0}" -lt "$NEED" ] || echo "ok first=$first end=$now" > "$OUT"
+echo "開機動畫：可以登入時播了 ${first:-?}，交接時 ${now:-?}（0.01 秒）"
+plymouth deactivate || true

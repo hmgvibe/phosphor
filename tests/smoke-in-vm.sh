@@ -8,6 +8,7 @@ for p in sway surface-ui swayidle; do
   if pgrep -u display -f "$p" >/dev/null; then echo "$p=up"; else echo "$p=down"; fi
 done
 if pgrep -x plymouthd >/dev/null; then echo splash_ended=no; else echo splash_ended=ok; fi
+echo "splash_played=$(cat /run/phosphor-splash)"
 systemctl show -p ActiveState,ExecMainStatus phosphor-handover plymouth-quit | tr '\n' ' '; echo
 echo "mem_mb=$(free -m | awk '/^Mem/{print $3}')"
 for s in NetworkManager nftables; do echo "$s=$(systemctl is-active $s)"; done

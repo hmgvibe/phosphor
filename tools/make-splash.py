@@ -238,11 +238,23 @@ fun shutdown() {
   show(line, rise, 0, 0.55 * (1 - ease(t / 20)));
 }
 
+# 實際經過的秒數。換成真正的顯示驅動時動畫會停一下，落後就一次走兩張，慢慢追回來
+now = 0;
+begin = -1;
+fun clock(seconds, part) {
+  global.now = seconds;
+}
+Plymouth.SetBootProgressFunction(clock);
+
 mode = Plymouth.GetMode();
 fun refresh() {
+  if (begin < 0 && now > 0) global.begin = now - t / 50;
   if (Window.GetWidth() > 0) {
     if (mode == "shutdown" || mode == "reboot") shutdown();
-    else boot();
+    else {
+      boot();
+      if (begin >= 0 && now - begin > t / 50 + 0.1) global.t++;
+    }
     global.t++;
   }
 }

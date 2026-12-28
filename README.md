@@ -58,7 +58,7 @@ sudo ./build.sh
   - Wi-Fi、配對和設定會帶到新版；自己改過的其他系統檔案不會。
   - 「系統檢查」頁可以手動檢查，或關掉「自動更新」。
   - 下載走 HTTPS 並核對 SHA-256，信任的是這個 GitHub 倉庫。能推送到這個倉庫的人，就能更新所有自動更新的機器。自己 fork 的話，請改 `overlay/etc/phosphor-update` 的網址。
-- **開機動畫**：Plymouth 主題，由 `tools/make-splash.py` 產生，改設計後重新執行再提交。最後一張會留到 Sway 接手；15 秒沒接手就改顯示文字。要看完整開機訊息，在開機選單按 `e`，刪掉 `quiet splash` 並加上 `nosplash`。
+- **開機動畫**：Plymouth 主題，由 `tools/make-splash.py` 產生，改設計後重新執行再提交。`phosphor-handover` 會等動畫播完才交接，最後一張留到 Sway 接手；15 秒沒接手就改顯示文字。要看完整開機訊息，在開機選單按 `e`，刪掉 `quiet splash` 並加上 `nosplash`。
 - **更新隨身碟時保留設定**：`tools/backup-settings.py` 從舊隨身碟取出 Wi-Fi、配對和畫質，`tools/add-settings.py` 放進新映像，第一次開機自動還原。這兩步都在自己的電腦上做，含設定的檔案不要上傳。
 - **熄屏**：沒有串流也沒有操作 10 分鐘就關背光，碰一下或按任何鍵恢復。Moonlight 開著而主電腦在線時不熄屏。
 - 三種畫質定義在 `overlay/usr/local/bin/surface-session`。

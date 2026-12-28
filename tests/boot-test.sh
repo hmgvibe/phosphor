@@ -132,6 +132,7 @@ check 'nvme_ro=1'
 check 'root_mb=[67][0-9]{3}$'
 check 'sway=up'
 check 'splash_ended=ok'
+check 'splash_played=ok'
 [ $splash = 0 ] || { echo "沒有通過：開機動畫" >&2; bad=1; }
 check 'surface-ui=up'
 check 'swayidle=up'

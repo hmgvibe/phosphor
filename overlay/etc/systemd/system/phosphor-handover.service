@@ -1,5 +1,5 @@
 [Unit]
-Description=開機動畫把螢幕讓給 Sway（畫面留著，不會變黑）
+Description=開機動畫播完後把螢幕讓給 Sway（畫面留著，不會變黑）
 DefaultDependencies=no
 After=systemd-user-sessions.service plymouth-start.service
 Before=getty@tty1.service
@@ -7,5 +7,5 @@ Before=getty@tty1.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=-/usr/bin/plymouth deactivate
-TimeoutStartSec=5
+ExecStart=-/usr/local/sbin/phosphor-handover
+TimeoutStartSec=10
