@@ -13,7 +13,7 @@ for f in \
   usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so \
   usr/lib/x86_64-linux-gnu/girepository-1.0/Gtk-4.0.typelib \
   usr/local/bin/surface-ui usr/local/bin/surface-session usr/local/bin/surface-check \
-  usr/local/bin/surface-brightness usr/bin/swaybg usr/share/plymouth/themes/phosphor/final.png usr/local/share/surface/logo.png \
+  usr/local/bin/surface-brightness usr/bin/swaybg usr/share/plymouth/themes/phosphor/final.png usr/local/share/surface/{logo,settings,power}.png \
   usr/local/sbin/surface-install usr/local/sbin/surface-slot usr/local/sbin/surface-update usr/bin/zstd usr/sbin/mkfs.vfat usr/bin/efibootmgr \
   home/display/.bash_profile etc/surface-root-uuid; do need "$f"; done
 

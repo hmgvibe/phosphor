@@ -609,7 +609,15 @@ button.back { padding: 0 40px 0 32px; background: #181e25; }
 .title { font-size: 56px; }
 entry { min-height: 140px; font-size: 60px; border-radius: 24px; padding: 0 40px;
         background: #161c22; color: #e8ecf0; caret-color: #e8ecf0; border: 2px solid #3d4a57; }
-.panel { background: #181e25; border-radius: 40px; padding: 56px; }
+.side { background: #181e25; padding: 88px 96px 152px 96px; }
+.side .state { font-size: 38px; }
+.host { font-size: 88px; }
+.detail { font-size: 34px; color: #9aa7b4; }
+button.icon { min-width: 112px; min-height: 112px; padding: 0; border-radius: 56px; background: #232a32; }
+.seg { background: #101418; border-radius: 66px; padding: 10px; }
+.seg button { min-height: 112px; padding: 0; border-radius: 56px; font-size: 38px; background: transparent; color: #9aa7b4; }
+.seg button:checked { background: #303a45; color: #e8ecf0; }
+.side button.go { min-height: 168px; border-radius: 84px; font-size: 54px; }
 .state { font-size: 38px; color: #9aa7b4; }
 button.auto { min-height: 84px; padding: 0 20px 0 32px; border-radius: 42px; font-size: 34px; color: #9aa7b4; }
 button.auto:checked { background: #1c2c47; color: #e8ecf0; }
@@ -636,10 +644,11 @@ button.tile { min-height: 172px; padding: 0 40px; border-radius: 28px; backgroun
 button.tile:active { background: #2a333d; }
 .tile .name { font-size: 42px; }
 .tile .note { font-size: 32px; color: #9aa7b4; }
-button.chip { min-height: 84px; padding: 0 36px; border-radius: 42px; background: #181e25; color: #9aa7b4; }
+button.chip { min-height: 112px; padding: 0 24px; border-radius: 56px; background: transparent; color: #9aa7b4; }
 button.chip:active { background: #2a333d; }
 button.chip.low { color: #ff9b8f; }
-button.tile.tall { min-height: 260px; padding: 0 56px; }
+button.chip.on { color: #4cc38a; }
+button.tile.tall { min-height: 260px; padding: 0 48px; }
 button.tile.small { min-height: 136px; }
 .item { min-height: 120px; padding: 0 36px; border-radius: 24px; background: #181e25; }
 .item .name { font-size: 40px; }
@@ -778,13 +787,15 @@ def main():
         w.add_controller(touch)
         return w
 
-    LOGO = "/usr/local/share/surface/logo.png"  # 由 tools/make-splash.py 產生
+    ART = "/usr/local/share/surface/"  # logo.png 和圖示，由 tools/make-splash.py 產生
     EDGE = 64  # 主畫面左側預留的空間，讓大字能往左移，抵銷字型本身的留白
 
-    def set_ink_text(w, text, px):
+    def set_ink_text(w, text, px, line=1):
         """設定文字，並讓筆畫（不是字框）的左緣對齊。字級用屬性設定，這樣不必等樣式載入就能量。"""
         attrs = Pango.AttrList()
         attrs.insert(Pango.attr_size_new_absolute(px * Pango.SCALE))
+        if line != 1:
+            attrs.insert(Pango.attr_line_height_new(line))
         w.set_attributes(attrs)
         w.set_label(text)
         ink, _ = w.get_layout().get_pixel_extents()
@@ -1027,7 +1038,7 @@ def main():
                 now = time.strftime("%H:%M")
                 if self.live["clock"].get_label() != now:  # 沒變就不重畫
                     t = time.localtime()
-                    set_ink_text(self.live["clock"], now, 420)
+                    set_ink_text(self.live["clock"], now, 528, .75)   # 縮小行高，日期才會貼近時鐘
                     set_ink_text(self.live["date"],
                                  f"{t.tm_mon} 月 {t.tm_mday} 日　星期{'一二三四五六日'[t.tm_wday]}", 56)
 
@@ -1046,78 +1057,74 @@ def main():
                         return
                     wifi, battery = result
                     self.wifi_now = wifi
-                    live["wifi"].get_child().set_label("Wi-Fi　" + wifi)
+                    self.show_wifi()
                     live["battery"].set_visible(bool(battery))   # 沒有電池就不顯示
                     live["battery"].get_child().set_label(battery_text(battery))
                     low = battery and battery[0] <= BatteryAlert.LEVELS[0] and battery[1] == "Discharging"
-                    for name, warn in (("wifi", wifi == WIFI_OFF), ("battery", low)):
-                        (live[name].add_css_class if warn else live[name].remove_css_class)("low")
-                    live["camera"].set_label(camera_text())
-                    if "disk" in live:
-                        live["disk"].set_label(disk_state(read_line(DISK_STATUS))[1])
+                    (live["battery"].add_css_class if low else live["battery"].remove_css_class)("low")
+                    live["camera"].set_visible(os.path.exists(CAMERA_LIVE))
                     self.show_notice()
                 self.background(work, done)
             return True
 
-        # 主畫面：最上面是 logo、更新提示和狀態；中間左邊時鐘、右邊連線；下面是常用功能，其餘在設定頁
+        # 主畫面：左邊是狀態和時鐘，右邊整面是連線區；其餘功能都在設定頁
         def home(self):
             self.stop_camera()
             self.up = self.home
             live = {"clock": label("", "clock", xalign=0), "date": label("", "date", xalign=0),
-                    "message": label("", "state", wrap=True, xalign=0, max_width_chars=30)}
-            page = box(gap=72, margin_top=96, margin_bottom=96, margin_start=112 - EDGE, margin_end=112)
-            page.add_css_class("home")
+                    "message": label("", "state", wrap=True, xalign=0, max_width_chars=20, visible=False)}
+            left = box(gap=0, hexpand=True, margin_top=88, margin_bottom=96, margin_start=112 - EDGE, margin_end=88)
 
-            top = box(False, gap=24)
-            top.set_size_request(-1, 108)   # 更新提示的高度，出現時才不會推動版面
-            logo = Gtk.Picture.new_for_filename(LOGO)
+            top = box(False, gap=0, margin_start=EDGE)
+            top.set_size_request(-1, 112)   # 和右邊的圓形按鈕一樣高
+            logo = Gtk.Picture.new_for_filename(ART + "logo.png")
             logo.set_can_shrink(False)
             logo.set_can_target(False)
             logo.set_valign(Gtk.Align.CENTER)
-            logo.set_margin_start(EDGE)
             top.append(logo)
             top.append(box(hexpand=True))
-            live["notice"] = box(False, valign=Gtk.Align.CENTER, visible=False)
-            live["notice"].add_css_class("notice")
-            top.append(live["notice"])
-            for name_id, action in (("wifi", self.wifi_page), ("battery", self.power_popup)):
+            for name_id, action in (("camera", self.camera_page), ("wifi", self.wifi_page), ("battery", self.power_popup)):
                 chip = button("", action, "chip")
                 chip.set_valign(Gtk.Align.CENTER)
                 chip.set_child(label("", ellipsize=Pango.EllipsizeMode.END, max_width_chars=26))
+                chip.set_visible(name_id == "wifi")
                 live[name_id] = chip
                 top.append(chip)
-            live["wifi"].get_child().set_label("Wi-Fi　" + self.wifi_now)
-            live["battery"].set_visible(False)
-            page.append(top)
+            live["camera"].get_child().set_label("鏡頭使用中")   # 主電腦正在拍攝時才出現
+            live["camera"].add_css_class("on")
+            left.append(top)
 
-            clock = box(gap=0, valign=Gtk.Align.CENTER, hexpand=True)
-            clock.append(live["clock"])
-            clock.append(live["date"])
-            panel, primary = self.connect_panel(live)
-            middle = box(False, gap=96, vexpand=True)
-            middle.append(clock)
-            middle.append(panel)
-            page.append(middle)
+            live["notice"] = box(False, halign=Gtk.Align.START, margin_start=EDGE, margin_top=56, visible=False)
+            live["notice"].add_css_class("notice")
+            left.append(live["notice"])
+            left.append(box(vexpand=True))
+            left.append(live["date"])
+            left.append(live["clock"])
 
-            tiles = box(False, gap=28, homogeneous=True, margin_start=EDGE)
-            disk = [("disk", "硬碟", disk_state(read_line(DISK_STATUS))[1], self.disk_page)] if os.path.exists(INSTALLED) else []
-            for name_id, name, note, action in (
-                    ("camera", "鏡頭", camera_text(), self.camera_page),
-                    *disk,
-                    ("settings", "設定", "Wi-Fi、主電腦、系統", self.settings_page),
-                    ("power", "電源", "關機、重新開機", self.power_popup)):
-                b, live[name_id] = tile(name, note, action)
-                tiles.append(b)
-            page.append(tiles)
+            side, primary = self.connect_side(live)
+            page = box(False, gap=0)
+            page.append(left)
+            page.append(side)
 
             self.live = live
             self.popup = False
             self.win.set_child(Gtk.Overlay(child=page))  # 彈窗會疊在上面
             self.win.set_focus(primary)
+            self.show_wifi()
             self.show_clock()
             self.show_host()
             self.show_notice()
             self.poll()
+
+        def show_wifi(self):
+            chip, off = self.live["wifi"], self.wifi_now == WIFI_OFF
+            chip.get_child().set_label("Wi-Fi " + self.wifi_now if off else self.wifi_now)
+            (chip.add_css_class if off else chip.remove_css_class)("low")
+
+        def say(self, text):
+            """連線區的說明，沒有要說的就不占位置。"""
+            self.live["message"].set_label(text)
+            self.live["message"].set_visible(bool(text))
 
         def settings_page(self):
             self.up = self.settings_page
@@ -1126,15 +1133,23 @@ def main():
                 self.home()   # 連線狀態顯示在主畫面，離開 Moonlight 後也回到那裡
                 self.session("open")
             grid = Gtk.Grid(column_homogeneous=True, column_spacing=28, row_spacing=28, margin_top=24)
+            disk = [("硬碟", disk_state(read_line(DISK_STATUS))[1], self.disk_page)] if os.path.exists(INSTALLED) else []
             items = [tile(name, note, action)[0] for name, note, action in (
                 ("Wi-Fi", self.wifi_now, self.wifi_page),
                 ("主電腦", read_line(HOST_FILE) or "還沒設定", self.host_page),
-                ("Moonlight", "選擇其他程式、調整串流設定", moonlight),
+                ("Moonlight", "其他程式、串流設定", moonlight),
+                ("鏡頭", camera_text(), self.camera_page),
+                *disk,
                 ("系統檢查與更新", "Phosphor 版本 " + (read_line("/etc/phosphor-version") or "?"), self.check_page))]
             for i, b in enumerate(items):
                 b.add_css_class("tall")
-                grid.attach(b, i % 2, i // 2, 1, 1)
-            self.page("設定", grid, back=self.home)
+                grid.attach(b, i % 3, i // 3, 1, 1)
+            auto = box(False)
+            auto.add_css_class("bar")
+            auto.append(label("主電腦一開機就自動亮屏並連線", "state", xalign=0, hexpand=True))
+            auto.append(switch("自動連線", read_line(AUTO_FILE) != "off",
+                               lambda on: write_line(AUTO_FILE, "on" if on else "off")))
+            self.page("設定", grid, auto, back=self.home)
             items[0].grab_focus()
 
         def show_notice(self):
@@ -1173,42 +1188,62 @@ def main():
                     words.set_label(update_text(read_line(UPDATE_STATUS))[1] or "無法更新，請稍後再試。")
             self.background(lambda: run(["systemctl", "--no-ask-password", "start", "surface-update-apply.service"]), done)
 
-        def connect_panel(self, live):
-            panel = box(gap=28, valign=Gtk.Align.CENTER)
-            panel.add_css_class("panel")
-            panel.set_size_request(1080, -1)
-            if not read_line(HOST_FILE):
-                panel.append(label("選擇主電腦", "title", xalign=0))
+        def connect_side(self, live):
+            side = box(gap=0)
+            side.add_css_class("side")
+            side.set_size_request(1000, -1)
+            icons = box(False, gap=24, halign=Gtk.Align.END)
+            for name, art, action in (("設定", "settings.png", self.settings_page), ("電源", "power.png", self.power_popup)):
+                b = button("", action, "icon")
+                b.set_tooltip_text(name)
+                picture = Gtk.Picture.new_for_filename(ART + art)
+                picture.set_can_shrink(False)
+                picture.set_halign(Gtk.Align.CENTER)
+                picture.set_valign(Gtk.Align.CENTER)
+                b.set_child(picture)
+                icons.append(b)
+            side.append(icons)
+            side.append(box(vexpand=True))
+            host = read_line(HOST_FILE)
+            if not host:
+                side.append(label("選擇主電腦", "host", xalign=0, margin_bottom=40))
                 primary = button("手動輸入", self.host_input, "main", "go")
-                panel.append(self.finder(3, lambda: primary.remove_css_class("main")))
-            else:
-                panel.append(label("延伸螢幕", "title", xalign=0))
-                row = box(False, gap=16)
-                live["dot"] = label("●", "dot")
-                live["state"] = label("正在確認主電腦…", "state", xalign=0, hexpand=True)
-                row.append(live["dot"])
-                row.append(live["state"])
-                row.append(switch("自動連線", read_line(AUTO_FILE) != "off",
-                                  lambda on: write_line(AUTO_FILE, "on" if on else "off")))
-                panel.append(row)
-                chosen, group = read_quality(), None
-                for quality, name, note in QUALITY:
-                    b = Gtk.ToggleButton(focus_on_click=False, active=quality == chosen)
-                    b.add_css_class("option")
-                    if group:
-                        b.set_group(group)
-                    group = group or b
-                    line = box(False)
-                    line.append(label(name, xalign=0, hexpand=True))
-                    line.append(label(note, "note"))
-                    b.set_child(line)
-                    b.connect("toggled", lambda w, k=quality: w.get_active() and write_line(QUALITY_FILE, k))
-                    panel.append(b)
-                primary = button("連線", lambda: self.session("stream", read_quality()), "main", "go")
-            panel.append(primary)
-            panel.append(live["message"])
-            live["message"].set_label("短按電源鍵可返回上一層")
-            return panel, primary
+                side.append(self.finder(3, lambda: primary.remove_css_class("main")))
+                side.append(live["message"])
+                primary.set_margin_top(56)
+                side.append(primary)
+                return side, primary
+            row = box(False, gap=20)
+            live["dot"] = label("●", "dot")
+            live["state"] = label("正在確認主電腦…", "state", xalign=0)
+            row.append(live["dot"])
+            row.append(live["state"])
+            side.append(row)
+            side.append(label(host, "host", xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=12))
+            side.append(live["message"])
+            chosen, group = read_quality(), None
+            seg = box(False, gap=8, homogeneous=True, margin_top=64)
+            seg.add_css_class("seg")
+            detail = label("", "detail", margin_top=28, margin_bottom=52)
+            for quality, name, note in QUALITY:
+                b = Gtk.ToggleButton(label=name, focus_on_click=False, active=quality == chosen)
+                if group:
+                    b.set_group(group)
+                group = group or b
+                if quality == chosen:
+                    detail.set_label(note)
+
+                def pick(w, k=quality, n=note):
+                    if w.get_active():
+                        write_line(QUALITY_FILE, k)
+                        detail.set_label(n)
+                b.connect("toggled", pick)
+                seg.append(b)
+            side.append(seg)
+            side.append(detail)
+            primary = button("連線", lambda: self.session("stream", read_quality()), "main", "go")
+            side.append(primary)
+            return side, primary
 
         def session(self, *args, auto=False):
             if not auto:
@@ -1218,7 +1253,7 @@ def main():
                 os.remove(MANUAL_FILE)
             except OSError:
                 pass
-            self.live["message"].set_label("正在啟動…")
+            self.say("正在啟動…短按電源鍵可以隨時返回")
             self.busy += 1
 
             def done(result):
@@ -1238,8 +1273,8 @@ def main():
                         text = "連線中斷，主電腦可用時會自動重試。" if self.auto.tries < Auto.TRIES \
                             else "連不上，請確認主電腦後按「連線」。"
                     else:
-                        text = "短按電源鍵可返回上一層"
-                    self.live["message"].set_label(text)
+                        text = ""
+                    self.say(text)
                 self.poll()
             self.background(lambda: run(["surface-session", *args], timeout=None), done)
 
@@ -1301,7 +1336,7 @@ def main():
         def finder(self, limit, found=lambda: None):
             """自動搜尋主電腦並列成按鈕。沒找到就一直找，直到離開這個畫面。"""
             area, rows = box(gap=28), box(gap=20)
-            state = label("正在搜尋主電腦…", "state", wrap=True, xalign=0, max_width_chars=30)
+            state = label("正在搜尋主電腦…", "state", wrap=True, xalign=0, max_width_chars=20)
             area.append(state)
             area.append(rows)
 

@@ -4,7 +4,7 @@
 import base64, io, json, math, os, re, sys
 from PIL import Image, ImageDraw, ImageFilter
 
-LOGO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../overlay/usr/local/share/surface/logo.png")
+ART = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../overlay/usr/local/share/surface/")
 THEME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../overlay/usr/share/plymouth/themes/phosphor")
 INK, SUN, BG = (0xE8, 0xEC, 0xF0), (0xFF, 0xC4, 0x66), (0x10, 0x14, 0x18)
 SCALE, SS = 3, 4          # 每單位 3 像素（2736x1824 上名字寬約 1040），4 倍取樣再縮小
@@ -162,6 +162,20 @@ def logo(unit=1.25):
     return c.image()
 
 
+# 主畫面的圓形按鈕，畫在 24x24 的格子裡
+RING = "a2.3 2.3 0 0 1 4.6 0a2.3 2.3 0 0 1 -4.6 0"
+ICONS = {"settings": f"M4 7H12.9{RING}M17.5 7H20M4 17H6.5{RING}M11.1 17H20",
+         "power": "M12 3.5V11.5M7 6.6a7.6 7.6 0 0 0 5 13.32a7.6 7.6 0 0 0 5 -13.32"}
+
+
+def icon(name, unit=2.25):
+    c = Canvas((0, 0, 24, 24), unit, INK)
+    for stroke in sample(ICONS[name], .05):
+        for x, y in stroke:
+            c.dot(x, y, .9)
+    return c.image()
+
+
 SCRIPT = '''# Phosphor 開機動畫。由 tools/make-splash.py 產生，要改請改那裡。每秒 50 張。
 Window.SetBackgroundTopColor(%(bg)s);
 Window.SetBackgroundBottomColor(%(bg)s);
@@ -281,13 +295,19 @@ Promise.all(Object.entries(SRC).map(([k,v])=>{I[k]=new Image;I[k].src='data:imag
 </script></html>'''
 
 
+def art():
+    logo().save(ART + "logo.png", "PNG", optimize=True)
+    for name in ICONS:
+        icon(name).save(f"{ART}{name}.png", "PNG", optimize=True)
+
+
 def main(preview=None):
     files, where = build()
     os.makedirs(THEME, exist_ok=True)
     for old in os.listdir(THEME):
         if old.endswith(".png"):
             os.remove(os.path.join(THEME, old))
-    logo().save(LOGO, "PNG", optimize=True)
+    art()
     data = {}
     for name, im in files.items():
         buf = io.BytesIO()

@@ -86,15 +86,15 @@ for _ in $(seq 1 90); do
   kill -0 "$QPID" 2>/dev/null || break
 done
 # 主畫面 → Enter 進入「設定主電腦」→ 返回主畫面 → 設定頁 → Wi-Fi 頁 → 返回設定頁 → 返回主畫面 → 打開電源彈窗，各截一張
-# 從隨身碟開機時，主按鈕後面依序是鏡頭、設定、電源
+# 主按鈕往回數，前面依序是電源、設定
 python3 - "$W/mon" "$W" <<'EOF' || true
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5)
 for cmd, wait in ((f"screendump {sys.argv[2]}/first.ppm", 2), (f"screendump {sys.argv[2]}/home.ppm", 3), ("sendkey ret", 3), (f"screendump {sys.argv[2]}/host.ppm", 3),
                   ("sendkey shift-tab", 1), ("sendkey ret", 3), (f"screendump {sys.argv[2]}/back.ppm", 3),
-                  *[("sendkey tab", .4)] * 2, ("sendkey ret", 3), (f"screendump {sys.argv[2]}/settings.ppm", 3),
+                  *[("sendkey shift-tab", .4)] * 2, ("sendkey ret", 3), (f"screendump {sys.argv[2]}/settings.ppm", 3),
                   ("sendkey ret", 6), (f"screendump {sys.argv[2]}/wifi.ppm", 3), ("sendkey shift-tab", 1), ("sendkey ret", 3),
-                  ("sendkey shift-tab", 1), ("sendkey ret", 3), *[("sendkey tab", .4)] * 3, ("sendkey ret", 3), (f"screendump {sys.argv[2]}/power.ppm", 3), ("sendkey ret", 2)):
+                  ("sendkey shift-tab", 1), ("sendkey ret", 3), ("sendkey shift-tab", .4), ("sendkey ret", 3), (f"screendump {sys.argv[2]}/power.ppm", 3), ("sendkey ret", 2)):
     s.sendall((cmd + "\n").encode()); time.sleep(wait)
 EOF
 # 等第二段測完；看到 AUTO-KEY 就按一個鍵，模擬有人碰了一下
@@ -209,11 +209,11 @@ red = sum(all(abs(a - b) <= 6 for a, b in zip(p, (0x8c, 0x2f, 0x39))) for p in p
 print(f"電源彈窗：關機鍵 {red:.2%}，和主畫面的差異 {diff(home, pixels(sys.argv[6])):.1%}")
 if red < .01 or diff(home, pixels(sys.argv[6])) < .5:
     print("  電源彈窗不正確"); bad = True
-# 時鐘和日期的筆畫左緣要和下方按鈕對齊（x = 112）
+# 日期和時鐘的筆畫左緣要和 logo 對齊（x = 112）
 with open(sys.argv[2], "rb") as f:
     f.readline(); w, h = map(int, f.readline().split()); f.readline(); d = f.read()
 bands = []  # 左半邊每一段文字：[開始列, 結束列, 最左的亮點]
-for y in range(300, 1450):
+for y in range(900, 1780):
     row = d[3 * w * y + 1:3 * (w * y + 1300):3]  # 綠色通道
     x = next((i for i, v in enumerate(row) if v > 0x58), None)
     if x is None: continue
