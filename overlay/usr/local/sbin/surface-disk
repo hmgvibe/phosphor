@@ -29,8 +29,6 @@ server signing = mandatory
 map to guest = never
 restrict anonymous = 2
 max connections = 16
-durable handles = yes
-smb2 leases = yes
 [{SHARE}]
 path = {FILES}
 read only = no

@@ -270,7 +270,7 @@ class Disk(unittest.TestCase):
         self.assertEqual(m.open_files(folder + look), ([], False))
         self.assertEqual(m.open_files(read + read + folder), (["影片.mp4"], False))
         self.assertEqual(m.open_files(read + write), (["影片.mp4", "報告: a.docx"], True))
-        self.assertIn("durable handles = yes", m.CONFIG)
+        self.assertNotIn("durable", m.CONFIG)     # 7.3.10 的斷線接續在虛擬機測試中接不回來
 
     def test_busy(self):
         busy = load_ui().disk_busy
