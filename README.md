@@ -60,6 +60,8 @@ sudo ./build.sh
   - 下載走 HTTPS 並核對 SHA-256，信任的是這個 GitHub 倉庫。能推送到這個倉庫的人，就能更新所有自動更新的機器。自己 fork 的話，請改 `overlay/etc/phosphor-update` 的網址。
 - **開機動畫**：Plymouth 主題，由 `tools/make-splash.py` 產生，改設計後重新執行再提交。`phosphor-handover` 會等動畫播完才交接，最後一張留到 Sway 接手；15 秒沒接手就改顯示文字。要看完整開機訊息，在開機選單按 `e`，刪掉 `quiet splash` 並加上 `nosplash`。
 - **更新隨身碟時保留設定**：`tools/backup-settings.py` 從舊隨身碟取出 Wi-Fi、配對和畫質，`tools/add-settings.py` 放進新映像，第一次開機自動還原。這兩步都在自己的電腦上做，含設定的檔案不要上傳。
+- **亮度**：音量鍵調整，每次都存進 `~/.config/surface-display/brightness`，開機時由 `surface-brightness restore` 套用，更新系統也會帶過去。
+- **低電量提示**：沒接電源時，降到 20%、10%、5% 各提醒一次，用 gtk4-layer-shell 疊在全螢幕串流上；10% 以下會留著，直到按「知道了」或接上電源。
 - **熄屏**：沒有串流也沒有操作 10 分鐘就關背光，碰一下或按任何鍵恢復。Moonlight 開著而主電腦在線時不熄屏。
 - 三種畫質定義在 `overlay/usr/local/bin/surface-session`。
 

@@ -2,30 +2,33 @@
 # 系統檢查：列出核心、解碼、觸控、網路和資源用量。
 ok()  { printf '[通過] %s\n' "$*"; }
 bad() { printf '[問題] %s\n' "$*"; }
-inf() { printf '       %s\n' "$*"; }
+say() { printf '[資訊] %s\n' "$*"; }
+inf() { printf '       %s\n' "$*"; }   # 上一項的補充說明
 
 k=$(uname -r)
 case $k in *surface*) ok "核心 $k" ;; *) bad "核心是 $k，不是 surface 核心（可能是 Secure Boot 擋下）" ;; esac
 
 va=$(vainfo --display drm 2>/dev/null)
 for p in HEVCMain HEVCMain444; do
-  if grep -qE "VAProfile$p *:.*VAEntrypointVLD" <<<"$va"; then ok "硬體解碼 $p"; else bad "沒有硬體解碼 $p"; fi
+  name="HEVC"; [ "$p" = HEVCMain ] || name="HEVC 4:4:4"
+  if grep -qE "VAProfile$p *:.*VAEntrypointVLD" <<<"$va"; then ok "硬體解碼 $name"; else bad "沒有硬體解碼 $name"; fi
 done
 
 names=$(cat /sys/class/input/event*/device/name 2>/dev/null)
-if pgrep -x iptsd >/dev/null; then ok "觸控服務 iptsd 執行中"; else bad "iptsd 沒有執行"; fi
+if pgrep -x iptsd >/dev/null; then ok "觸控服務執行中"; else bad "觸控服務（iptsd）沒有執行"; fi
 if grep -qiE 'touch' <<<"$names"; then ok "找到觸控裝置"; else bad "沒有觸控裝置"; fi
 if grep -qiE 'stylus|pen' <<<"$names"; then ok "找到筆"; else bad "沒有找到筆"; fi
 
 w=$(nmcli -t -f IN-USE,SIGNAL,FREQ,RATE device wifi list --rescan no 2>/dev/null | grep '^\*' | head -1)
 if [ -n "$w" ]; then
   IFS=: read -r _ sig freq rate <<<"$w"; ok "Wi-Fi 已連線"; inf "訊號 $sig%，$freq，$rate"
-else inf "Wi-Fi 沒有連線"; fi
+else say "Wi-Fi 沒有連線"; fi
 h=$(head -n1 "${XDG_CONFIG_HOME:-$HOME/.config}/surface-display/host" 2>/dev/null)
 if [ -n "$h" ]; then
   if p=$(ping -c 10 -i 0.2 -W 1 "$h" 2>/dev/null); then
-    ok "主電腦有回應"; inf "$(tail -2 <<<"$p" | tr '\n' ' ')"
-  else inf "主電腦沒有回應 ping（Windows 可能擋掉，不代表不能串流）"; fi
+    ok "主電腦有回應"
+    inf "平均延遲 $(sed -n 's|^rtt.*= [^/]*/\([^/]*\)/.*|\1|p' <<<"$p") ms，丟包 $(sed -n 's/.* \([0-9.]*%\) packet loss.*/\1/p' <<<"$p")"
+  else say "主電腦沒有回應 ping"; inf "Windows 可能擋掉，不代表不能串流"; fi
 fi
 
 b=$(ls -d /sys/class/backlight/*/ 2>/dev/null | head -1)
@@ -42,5 +45,6 @@ if [ "$u" -le 5120 ]; then ok "系統占用 $u MB"; else bad "系統占用 $u MB
 m=$(free -m | awk '/^Mem/{print $3}')
 if [ "$m" -le 700 ]; then ok "記憶體使用 $m MB"; else bad "記憶體使用 $m MB，超過 700 MB"; fi
 t=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -1)
-[ -z "$t" ] || inf "最高溫度 $((t / 1000)) 度"
-inf "開機時間：$(systemd-analyze time 2>/dev/null | head -1 | sed 's/.*= //')"
+[ -z "$t" ] || say "最高溫度 $((t / 1000)) 度"
+s=$(systemd-analyze time 2>/dev/null | sed -n '1s/.*= //p')
+[ -z "$s" ] || say "開機時間 $s"

@@ -85,17 +85,18 @@ for _ in $(seq 1 90); do
   grep -q SMOKE-END "$OUT/serial.txt" 2>/dev/null && break
   kill -0 "$QPID" 2>/dev/null || break
 done
-# 主畫面 → Enter 進入「設定主電腦」→ 返回主畫面 → 打開電源彈窗，各截一張
+# 主畫面 → Enter 進入「設定主電腦」→ 返回主畫面 → Wi-Fi 頁 → 返回 → 打開電源彈窗，各截一張
 python3 - "$W/mon" "$W" <<'EOF' || true
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5)
 for cmd, wait in ((f"screendump {sys.argv[2]}/first.ppm", 2), (f"screendump {sys.argv[2]}/home.ppm", 3), ("sendkey ret", 3), (f"screendump {sys.argv[2]}/host.ppm", 3),
                   ("sendkey shift-tab", 1), ("sendkey ret", 3), (f"screendump {sys.argv[2]}/back.ppm", 3),
+                  ("sendkey tab", .4), ("sendkey ret", 6), (f"screendump {sys.argv[2]}/wifi.ppm", 3), ("sendkey shift-tab", 1), ("sendkey ret", 3),
                   *[("sendkey tab", .4)] * 6, ("sendkey ret", 3), (f"screendump {sys.argv[2]}/power.ppm", 3), ("sendkey ret", 2)):
     s.sendall((cmd + "\n").encode()); time.sleep(wait)
 EOF
 # 等第二段測完；看到 AUTO-KEY 就按一個鍵，模擬有人碰了一下
-key=; enter=
+key=; enter=; toast=
 for i in $(seq 1 180); do
   sleep 2
   if [ "$i" -gt 60 ] && ! grep -q AUTO-BEGIN "$OUT/serial.txt"; then echo "第二段測試沒有開始"; break; fi
@@ -106,6 +107,10 @@ for i in $(seq 1 180); do
   if [ -z "$enter" ] && grep -q AUTO-ENTER "$OUT/serial.txt"; then
     enter=1
     python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5); s.sendall(f"screendump {sys.argv[2]}/find.ppm\n".encode()); time.sleep(2); s.sendall(b"sendkey ret\n"); time.sleep(1)' "$W/mon" "$W" || true
+  fi
+  if [ -z "$toast" ] && grep -q TOAST-SHOT "$OUT/serial.txt"; then
+    toast=1
+    python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5); s.sendall(f"screendump {sys.argv[2]}/toast.ppm\n".encode()); time.sleep(2)' "$W/mon" "$W" || true
   fi
   if grep -q AUTO-END "$OUT/serial.txt"; then break; fi
   kill -0 "$QPID" 2>/dev/null || break
@@ -118,7 +123,7 @@ ffprobe -v error -count_frames -show_entries stream=codec_name,width,height,nb_r
 echo "鏡頭串流：$(cat "$W/camera.txt")，錯誤 $(wc -l < "$W/camera.err") 行"; head -5 "$W/camera.err"
 ffmpeg -v error -i "$W/camera.mp4" -frames:v 1 -y "$OUT/camera.png" || true
 tr -d '\r' < "$OUT/serial.txt" | sed -n '/AUTO-BEGIN/,/AUTO-END/p'
-for n in splash splash-dirty splash-gap first home host back power find; do
+for n in splash splash-dirty splash-gap first home host back wifi power find toast; do
   if [ -s "$W/$n.ppm" ]; then pnmtopng "$W/$n.ppm" > "$OUT/$n.png"; fi
 done
 
@@ -154,6 +159,8 @@ if [ "$codec,$cw,$ch" != h264,1920,1080 ] || [ "${frames:-0}" -lt 60 ] || [ -s "
 fi
 grep -q "rtsp://.*:8554/camera" "$W/onvif.xml" || { echo "沒有通過：ONVIF 影像位址" >&2; bad=1; }
 for t in find find_name connect offline close blank wake blank2 resume; do check "auto_$t=ok"; done
+for t in battery charging brightness brightness_gone; do check "toast_$t=ok"; done
+check 'brightness_saved=ok'
 check 'NetworkManager=active'
 check 'nftables=active'
 # 畫面要是正確大小、底色鋪滿，而且看得到藍色主按鈕
@@ -169,7 +176,8 @@ for path in sys.argv[1:6]:
     bg = sum(near(p, (0x10, 0x14, 0x18)) for p in px) / len(px)
     blue = sum(near(p, (0x2f, 0x6f, 0xde)) for p in px) / len(px)
     print(f"{path.rsplit('/', 1)[-1]}: {w}x{h} 底色 {bg:.0%} 主按鈕 {blue:.2%}")
-    if (w, h) != (2736, 1824) or bg < .4 or blue < .001:
+    # 輸入頁還沒輸入時，配對鍵是暗的，所以不檢查藍色
+    if (w, h) != (2736, 1824) or bg < .4 or (blue < .001 and "host" not in path):
         print("  畫面不正確"); bad = True
 # 設定頁要和主畫面不同，返回後要變回主畫面（時鐘可能跳一分鐘，所以容許一點差異）
 def pixels(path):

@@ -1,18 +1,33 @@
 #!/bin/bash
-# 螢幕亮度：surface-brightness up | down | off | on
+# 螢幕亮度：surface-brightness up | down | off | on | restore
 # off 只關背光、記住原本亮度，不關閉螢幕輸出，這樣觸控才能喚醒；on 恢復。
+# 每次調整都存進設定，開機時由 restore 套用；更新系統、強制關機或熄屏時關機都不會丟失。
 set -eu
 OFF="${XDG_RUNTIME_DIR:-/tmp}/surface-screen-off"  # 存在：目前熄屏中
+SAVE="${XDG_CONFIG_HOME:-$HOME/.config}/surface-display/brightness"   # 內容：亮度 最大值
 on() { [ -e "$OFF" ] || return 0; brightnessctl -q -c backlight -r >/dev/null; rm -f "$OFF"; }
 case "${1:-}" in
   up) step=5%+ ;;
   down) step=5%- ;;
+  restore) step='' ;;
   off) [ ! -e "$OFF" ] || exit 0; : > "$OFF"; brightnessctl -q -c backlight -s set 0; exit ;;
   on) on; exit ;;
   *) sed -n '2p' "$0"; exit 2 ;;
 esac
-if [ -e "$OFF" ]; then on; exit; fi
+if [ -n "$step" ] && [ -e "$OFF" ]; then on; exit; fi
+if [ -z "$step" ]; then
+  read -r want _ 2>/dev/null < "$SAVE" || exit 0
+  case $want in ''|*[!0-9]*|??????????*) exit 0 ;; esac
+fi
 # 用指數曲線，讓每一格看起來差不多；最暗保留最大亮度的 1%，不會變成全黑。
 max=$(brightnessctl -c backlight max)
 min=$((max / 100)); [ "$min" -ge 1 ] || min=1
-exec brightnessctl -q -c backlight -e4 -n"$min" set "$step"
+if [ -z "$step" ]; then
+  want=$((10#$want)); [ "$want" -ge "$min" ] || want=$min; [ "$want" -le "$max" ] || want=$max
+  exec brightnessctl -q -c backlight set "$want"
+fi
+brightnessctl -q -c backlight -e4 -n"$min" set "$step"
+mkdir -p "${SAVE%/*}"
+echo "$(brightnessctl -c backlight get) $max" > "$SAVE.$$"
+mv -f "$SAVE.$$" "$SAVE"
+pkill -USR2 -x surface-ui 2>/dev/null || true   # 主畫面會顯示目前亮度

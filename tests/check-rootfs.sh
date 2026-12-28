@@ -39,6 +39,8 @@ need usr/share/libcamera/ipa/softisp/ov5693.yaml
 need usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstx264.so
 need usr/lib/x86_64-linux-gnu/girepository-1.0/GstApp-1.0.typelib
 need usr/local/bin/surface-camera-share
+need usr/lib/x86_64-linux-gnu/girepository-1.0/Gtk4LayerShell-1.0.typelib
+need usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0
 if [ -e "$R/usr/bin/gcc" ] || ls -d "$R"/usr/src/linux-headers-* >/dev/null 2>&1; then echo "  編譯工具沒有移除乾淨" >&2; fail=1; fi
 for k in "$R"/boot/vmlinuz-*; do
   v=${k##*/vmlinuz-}

@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Surface 顯示器的觸控主畫面：時鐘、連線、Wi-Fi、檢查、關機。"""
+import ctypes
 import glob
 import http.client
 import json
@@ -18,6 +19,7 @@ HOST_FILE = os.path.join(CONF, "host")
 QUALITY_FILE = os.path.join(CONF, "quality")
 AUTO_FILE = os.path.join(CONF, "auto")  # 內容是 off 時不自動連線
 CAMERA_FILE = os.path.join(CONF, "camera")  # 傳到主電腦要用的鏡頭和色彩，例如 CAMF 0
+BRIGHTNESS_FILE = os.path.join(CONF, "brightness")  # surface-brightness 存的「亮度 最大值」
 SHARE_FILE = os.path.join(CONF, "camera-share")  # 內容是 on 時可以傳到主電腦
 RUN_DIR = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 IDLE_FILE = os.path.join(RUN_DIR, "surface-idle")        # swayidle：5 秒沒有操作
@@ -436,13 +438,70 @@ def wifi_text(nets):
     return f"{now['ssid']}　{now['band']}　{now['signal']}%" if now else "未連線"
 
 
-def battery_text(base="/sys/class/power_supply"):
-    for path in sorted(glob.glob(os.path.join(base, "BAT*"))):
+POWER = "/sys/class/power_supply"
+
+
+def read_battery(base=None):
+    """回傳 (電量百分比, 狀態)；沒有電池就是 None。"""
+    for path in sorted(glob.glob(os.path.join(base or POWER, "BAT*"))):
         level = read_line(os.path.join(path, "capacity"))
-        if level:
-            charging = read_line(os.path.join(path, "status")) == "Charging"
-            return f"電量 {level}%" + ("　充電中" if charging else "")
-    return "關機、重新開機"
+        if level.isdigit():
+            return int(level), read_line(os.path.join(path, "status"))
+    return None
+
+
+def battery_text(battery):
+    if not battery:
+        return "關機、重新開機"
+    return f"電量 {battery[0]}%" + ("　充電中" if battery[1] == "Charging" else "")
+
+
+class BatteryAlert:
+    """決定何時提醒電量不足：降到 20%、10%、5% 時各提醒一次，接上電源後重新計算。"""
+    LEVELS = (20, 10, 5)
+
+    def __init__(self):
+        self.told = 101
+
+    def step(self, battery):
+        """回傳要提醒的電量、"hide"（已接上電源，收起提示），或 None。"""
+        if not battery:
+            return None
+        level, status = battery
+        if status in ("Charging", "Full", "Not charging"):
+            self.told = 101
+            return "hide"
+        mark = min((x for x in self.LEVELS if level <= x), default=101)
+        if mark < self.told:
+            self.told = mark
+            return level
+        return None
+
+
+def brightness_percent(line):
+    """「亮度 最大值」換成 0 到 100。和 surface-brightness 用同樣的曲線，最暗的 1% 算 0。"""
+    m = re.fullmatch(r"(\d+) ([1-9]\d*)", line)
+    if not m:
+        return None
+    low = .01 ** .25
+    return round(min(1, max(0, ((int(m[1]) / int(m[2])) ** .25 - low) / (1 - low))) * 100)
+
+
+def parse_check(text):
+    """surface-check 的輸出 → [[狀態, 項目, 說明]]。狀態是 on（通過）、bad（問題）或空字串（資訊）。"""
+    items = []
+    for line in text.splitlines():
+        m = re.match(r"\[(通過|問題|資訊)\] (.+)", line)
+        if m:
+            items.append([{"通過": "on", "問題": "bad"}.get(m[1], ""), m[2].strip(), ""])
+        elif items and line.strip():
+            items[-1][2] = (items[-1][2] + "　" + line.strip()).strip()
+    return items
+
+
+def wifi_note(net):
+    parts = ["已連線"] if net["active"] else []
+    return "　".join(parts + ([] if net["secure"] else ["不需密碼"]) + [net["band"], f"{net['signal']}%"])
 
 
 def run(args, stdin=None, timeout=60):
@@ -454,11 +513,29 @@ def run(args, stdin=None, timeout=60):
         return False, str(e)
 
 
-KEYS = {
-    "abc": ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm.-"],
-    "ABC": ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM.-"],
-    "#+=": ["!@#$%^&*()", "_+=[]{}\\|/", ";:'\"<>?,`", "~.-"],
-}
+# 觸控鍵盤。整個鍵盤寬 20 格，一般按鍵 2 格；每頁前四排，最後一排另外排
+LETTERS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
+SYMBOLS = ["1234567890", "!@#$%^&*()", "_+=[]{}\\|/", ";:'\"<>?,"]
+
+
+def key_layout(letters):
+    """回傳 [(字元或功能, 欄, 列, 寬)]。功能：shift、delete、page、space、ok。"""
+    keys = []
+    for row, chars in enumerate(LETTERS if letters else SYMBOLS):
+        col = (3 if letters else 0) if row == 3 else 10 - len(chars)
+        keys += [(ch, col + 2 * i, row, 2) for i, ch in enumerate(chars)]
+    if letters:
+        keys += [("shift", 0, 3, 3), ("delete", 17, 3, 3)]
+        last = [("page", 3), ("-", 2), ("space", 8), (".", 2), ("ok", 5)]
+    else:
+        keys += [("delete", 16, 3, 4)]
+        last = [("page", 3), ("-", 2), ("`", 2), ("~", 2), ("space", 4), (".", 2), ("ok", 5)]
+    col = 0
+    for name, width in last:
+        keys.append((name, col, 4, width))
+        col += width
+    return keys
+
 
 CSS = """
 window { background: #101418; color: #e8ecf0; font-size: 34px; }
@@ -467,18 +544,29 @@ button { min-height: 96px; padding: 0 36px; border-radius: 20px; font-size: 34px
 button:active { background: #34404c; }
 button.main { background: #2f6fde; }
 button.danger { background: #8c2f39; }
-button.key { min-width: 120px; padding: 0; }
+.key { min-height: 148px; border-radius: 20px; font-size: 52px; background: #2a323b; }
+.key.word { font-size: 40px; background: #1d242c; }
+.key.down { background: #4a5a6b; }
+.key.held { background: #dfe5ec; color: #101418; }
+.key.main { background: #2f6fde; font-size: 46px; }
+.key.main.off { background: #1c2c47; color: #6b7885; }
+.key.main.down { background: #4d86ea; }
+button.back { padding: 0 40px 0 32px; background: #181e25; }
 .date, .dim { color: #9aa7b4; }
-.title { font-size: 52px; }
-entry { min-height: 96px; font-size: 40px; border-radius: 16px; padding: 0 28px;
+.title { font-size: 56px; }
+entry { min-height: 140px; font-size: 60px; border-radius: 24px; padding: 0 40px;
         background: #161c22; color: #e8ecf0; caret-color: #e8ecf0; border: 2px solid #3d4a57; }
 .panel { background: #181e25; border-radius: 40px; padding: 56px; }
-.panel .title { font-size: 56px; }
 .state { font-size: 38px; color: #9aa7b4; }
-button.auto { min-height: 76px; padding: 0 28px; border-radius: 38px; font-size: 32px; color: #9aa7b4; }
+button.auto { min-height: 84px; padding: 0 20px 0 32px; border-radius: 42px; font-size: 34px; color: #9aa7b4; }
 button.auto:checked { background: #1c2c47; color: #e8ecf0; }
+.track { min-width: 84px; min-height: 48px; border-radius: 24px; background: #3d4a57; }
+.knob { min-width: 36px; min-height: 36px; margin: 6px; border-radius: 18px; background: #9aa7b4; }
+button.auto:checked .track { background: #2f6fde; }
+button.auto:checked .knob { margin-left: 42px; background: #ffffff; }
 .dot { font-size: 34px; color: #6b7885; }
 .dot.on { color: #4cc38a; }
+.dot.bad { color: #ff9b8f; }
 button.option { min-height: 132px; padding: 0 40px; border-radius: 24px; font-size: 42px;
                 background: #232a32; border: 4px solid #232a32; }
 .warn { color: #ff9b8f; font-size: 40px; }
@@ -488,18 +576,28 @@ progressbar progress { min-height: 24px; border-radius: 12px; background: #2f6fd
 .notice { background: #1c2c47; border-radius: 28px; padding: 12px 12px 12px 36px; }
 .notice .state { color: #e8ecf0; }
 .notice button { min-height: 84px; }
-button.option:checked, button.found { background: #1c2c47; border-color: #2f6fde; }
+button.option:checked, button.found, button.now { background: #1c2c47; border-color: #2f6fde; }
 .option .note { font-size: 34px; color: #9aa7b4; }
 button.go { min-height: 172px; border-radius: 28px; font-size: 56px; font-weight: 500; }
 button.tile { min-height: 172px; padding: 0 40px; border-radius: 28px; background: #181e25; }
 button.tile:active { background: #2a333d; }
 .tile .name { font-size: 42px; }
 .tile .note { font-size: 32px; color: #9aa7b4; }
+.tile .note.low { color: #ff9b8f; }
+button.tile.small { min-height: 136px; }
+.item { min-height: 120px; padding: 0 36px; border-radius: 24px; background: #181e25; }
+.item .name { font-size: 40px; }
+.item .note { font-size: 32px; color: #9aa7b4; }
+.bar { background: #181e25; border-radius: 28px; padding: 24px 24px 24px 40px; }
+window.float { background: transparent; }
+.toast { background: #1d242c; border: 2px solid #3d4a57; border-radius: 36px; padding: 24px 28px 24px 44px; font-size: 42px; }
+.toast.urgent { background: #8c2f39; border-color: #ff9b8f; }
+.toast.urgent button { background: #a94450; }
+.toast progressbar trough { min-width: 560px; }
 .shade { background: rgba(0, 0, 0, 0.6); }
 .popup { background: #1d242c; border-radius: 40px; padding: 56px; }
 button.choice { min-height: 148px; border-radius: 28px; font-size: 46px; }
 button.choice:not(.danger) { background: #303a45; }
-textview, textview text { background: #161c22; color: #e8ecf0; font-size: 30px; }
 """
 
 
@@ -511,10 +609,20 @@ def main():
     os.environ.setdefault("LIBCAMERA_SOFTISP_MODE", "cpu")
     os.makedirs(os.path.dirname(LIBCAMERA_LOG), exist_ok=True)
     os.environ.setdefault("LIBCAMERA_LOG_FILE", LIBCAMERA_LOG)
+    signal.signal(signal.SIGUSR2, signal.SIG_IGN)   # 還沒準備好時按音量鍵，不能讓程式結束
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0")   # 一定要比 GTK 先載入
+    except OSError:
+        pass
     import gi
     gi.require_version("Gdk", "4.0")
     gi.require_version("Gtk", "4.0")
     from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as Layer
+    except (ImportError, ValueError):
+        Layer = None   # 沒有它只是少了浮在串流上的提示
 
     class CameraView(Gtk.Widget):
         texture, mirror = None, False
@@ -545,6 +653,75 @@ def main():
         b.connect("clicked", lambda *_: action())
         return b
 
+    def switch(text, on, changed):
+        """有文字的開關。changed(是否開啟)。"""
+        b = Gtk.ToggleButton(focus_on_click=False, valign=Gtk.Align.CENTER, active=on)
+        b.add_css_class("auto")
+        line, track, knob = box(False, gap=20), box(valign=Gtk.Align.CENTER), box(halign=Gtk.Align.START)
+        track.add_css_class("track")
+        knob.add_css_class("knob")
+        track.append(knob)
+        line.append(label(text))
+        line.append(track)
+        b.set_child(line)
+        b.connect("toggled", lambda w: changed(w.get_active()))
+        return b
+
+    def choice(name, note, action, *css):
+        """一整列的選項：左邊名稱，右邊說明。"""
+        b = button("", action, "option", *css)
+        line = box(False)
+        line.append(label(name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+        line.append(label(note, "note"))
+        b.set_child(line)
+        return b
+
+    def tile(name, note, action, *css):
+        """兩行的方塊：上面名稱，下面目前狀態。回傳 (按鈕, 狀態文字)。"""
+        b = button("", action, "tile", *css)
+        inner = box(gap=8, valign=Gtk.Align.CENTER)
+        inner.append(label(name, "name", xalign=0))
+        state = label(note, "note", xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        inner.append(state)
+        b.set_child(inner)
+        return b, state
+
+    def key(text, action, *css, repeat=False, on_release=False):
+        """鍵盤按鍵。一碰到就輸入，不等放開，打快時才不會漏字；會換頁的按鍵才等放開。"""
+        w = label(text, "key", *css, hexpand=True)
+        timer = [0]
+
+        def again():
+            action()
+            timer[0] = GLib.timeout_add(60, again)
+            return False
+
+        def down(*_):
+            w.add_css_class("down")
+            if not on_release:
+                action()
+            if repeat and not timer[0]:
+                timer[0] = GLib.timeout_add(450, again)
+
+        def up(*_):
+            w.remove_css_class("down")
+            if timer[0]:
+                GLib.source_remove(timer[0])
+                timer[0] = 0
+
+        def end(*_):
+            pressed = w.has_css_class("down")
+            up()
+            if on_release and pressed:
+                action()
+        touch = Gtk.GestureDrag()   # 按下就有反應，而且可以同時按好幾個鍵
+        touch.connect("drag-begin", down)
+        touch.connect("cancel", up)
+        touch.connect("drag-end", end)
+        w.connect("unmap", up)
+        w.add_controller(touch)
+        return w
+
     LOGO = "/usr/local/share/surface/logo.png"  # 由 tools/make-splash.py 產生
     EDGE = 64  # 主畫面左側預留的空間，讓大字能往左移，抵銷字型本身的留白
 
@@ -573,6 +750,8 @@ def main():
             self.idle_since = None
             self.probing = False
             self.camera = None  # 鏡頭頁開著時的狀態
+            self.alert = BatteryAlert()
+            self.floats = {}    # 浮在所有畫面上的提示：battery、brightness
 
         def do_activate(self):
             css = Gtk.CssProvider()
@@ -589,6 +768,9 @@ def main():
             GLib.timeout_add_seconds(15, self.poll)
             # 電源鍵在子頁面時回到第一頁（surface-session back 送來的）
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: (self.installing or self.home(), True)[1])
+            # 音量鍵調過亮度（surface-brightness 送來的）
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, lambda: (self.show_brightness(), True)[1])
+            self.check_battery()
 
         def background(self, work, done):
             """在背景執行 work，再回到畫面執行緒呼叫 done(結果)。"""
@@ -597,17 +779,84 @@ def main():
                 GLib.idle_add(lambda: (done(result), False)[1])
             threading.Thread(target=go, daemon=True).start()
 
-        def page(self, title, *content, back=None):
+        def page(self, title, *content, back=None, actions=()):
+            """子頁面：上面是返回、標題和右側的 actions。"""
             self.live = None
             self.stop_camera()
-            p = box(margin_top=60, margin_bottom=60, margin_start=80, margin_end=80)
-            head = box(False)
-            head.append(button("返回", back or self.home))
-            head.append(label(title, "title"))
+            p = box(gap=36, margin_top=80, margin_bottom=80, margin_start=112, margin_end=112)
+            head = box(False, gap=28)
+            head.append(button("‹ 返回", back or self.home, "back"))
+            head.append(label(title, "title", xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+            for w in actions:
+                head.append(w)
             p.append(head)
             for c in content:
                 p.append(c)
             self.win.set_child(p)
+
+        # 浮在所有畫面（包括全螢幕串流）上的提示，不搶鍵盤，旁邊照常可以觸控
+        def float_on(self, name, content, seconds, bottom=False):
+            """顯示提示；seconds 是幾秒後收起，0 是一直留著。"""
+            self.float_off(name)
+            if not Layer or not Layer.is_supported():
+                return
+            w = Gtk.Window(application=self, child=content)
+            w.add_css_class("float")
+            Layer.init_for_window(w)
+            Layer.set_namespace(w, "phosphor-" + name)
+            Layer.set_layer(w, Layer.Layer.OVERLAY)
+            Layer.set_keyboard_mode(w, Layer.KeyboardMode.NONE)
+            edge = Layer.Edge.BOTTOM if bottom else Layer.Edge.TOP
+            Layer.set_anchor(w, edge, True)
+            Layer.set_margin(w, edge, 56)
+            self.floats[name] = w
+            w.present()
+            if seconds:
+                GLib.timeout_add(int(seconds * 1000), lambda: self.floats.get(name) is w and self.float_off(name))
+
+        def float_off(self, name):
+            w = self.floats.pop(name, None)
+            if w:
+                w.destroy()
+            return False
+
+        def check_battery(self):
+            if self.auto.blank:   # 熄屏時看不到，等喚醒再提醒
+                return
+
+            def done(battery):
+                level = self.alert.step(battery)
+                if level == "hide":
+                    self.float_off("battery")
+                elif level is not None:
+                    urgent = level <= 10
+                    row = box(False, gap=36)
+                    row.add_css_class("toast")
+                    if urgent:
+                        row.add_css_class("urgent")
+                    row.append(label(f"電量只剩 {level}%，請馬上接上電源" if urgent else f"電量剩 {level}%，請接上電源"))
+                    row.append(button("知道了", lambda: self.float_off("battery")))
+                    self.float_on("battery", row, 0 if urgent else 12)
+            self.background(read_battery, done)
+
+        def show_brightness(self):
+            level = brightness_percent(read_line(BRIGHTNESS_FILE))
+            if level is None or self.auto.blank:
+                return
+            if "brightness" not in self.floats:
+                row = box(False, gap=32)
+                row.add_css_class("toast")
+                bar, words = Gtk.ProgressBar(valign=Gtk.Align.CENTER), label("", width_chars=5, xalign=1)
+                for w in (label("亮度"), bar, words):
+                    row.append(w)
+                self.osd = {"bar": bar, "words": words, "turn": 0}
+                self.float_on("brightness", row, 0, bottom=True)
+            osd = self.osd
+            osd["bar"].set_fraction(level / 100)
+            osd["words"].set_label(f"{level}%")
+            osd["turn"] += 1   # 連續調整時重新計時，停下來 1.5 秒後才收起
+            turn = osd["turn"]
+            GLib.timeout_add(1500, lambda: self.osd is osd and osd["turn"] == turn and self.float_off("brightness"))
 
         def mode(self):
             if not self.busy:
@@ -675,6 +924,8 @@ def main():
 
         def tick(self):
             self.beat += 1
+            if self.beat % 15 == 0:
+                self.check_battery()
             if self.installing:
                 return True
             idle = self.idle()
@@ -702,14 +953,16 @@ def main():
                     ok, out = run(["nmcli", "-t", "-f", "IN-USE,SIGNAL,FREQ,SECURITY,SSID",
                                    "device", "wifi", "list", "--rescan", "no"], timeout=10)
                     return (wifi_text(parse_wifi(out)) if ok else "無法讀取",
-                            battery_text())
+                            read_battery())
 
                 def done(result):
                     if self.live is not live:  # 已經離開這一頁
                         return
                     wifi, battery = result
                     live["wifi"].set_label(wifi)
-                    live["power"].set_label(battery)
+                    live["power"].set_label(battery_text(battery))
+                    low = battery and battery[0] <= BatteryAlert.LEVELS[0] and battery[1] == "Discharging"
+                    (live["power"].add_css_class if low else live["power"].remove_css_class)("low")
                     live["camera"].set_label(camera_text())
                     self.show_notice()
                 self.background(work, done)
@@ -744,19 +997,14 @@ def main():
             page.append(middle)
 
             tiles = box(False, gap=28, homogeneous=True, margin_start=EDGE)
-            for key, name, note, action in (
+            for name_id, name, note, action in (
                     ("wifi", "Wi-Fi", "正在確認…", self.wifi_page),
                     ("host", "主電腦", read_line(HOST_FILE) or "還沒設定", self.host_page),
                     ("moonlight", "Moonlight", "選擇程式和設定", lambda: self.session("open")),
                     ("camera", "鏡頭", camera_text(), self.camera_page),
                     ("check", "系統檢查", "解碼、觸控、資源", self.check_page),
                     ("power", "電源", "關機、重新開機", self.power_popup)):
-                b = button("", action, "tile")
-                inner = box(gap=8, valign=Gtk.Align.CENTER)
-                inner.append(label(name, "name", xalign=0))
-                live[key] = label(note, "note", xalign=0, ellipsize=Pango.EllipsizeMode.END)
-                inner.append(live[key])
-                b.set_child(inner)
+                b, live[name_id] = tile(name, note, action)
                 tiles.append(b)
             page.append(tiles)
 
@@ -815,15 +1063,12 @@ def main():
                 live["state"] = label("正在確認主電腦…", "state", xalign=0, hexpand=True)
                 row.append(live["dot"])
                 row.append(live["state"])
-                auto = Gtk.ToggleButton(label="自動連線", focus_on_click=False, valign=Gtk.Align.CENTER,
-                                        active=read_line(AUTO_FILE) != "off")
-                auto.add_css_class("auto")
-                auto.connect("toggled", lambda w: write_line(AUTO_FILE, "on" if w.get_active() else "off"))
-                row.append(auto)
+                row.append(switch("自動連線", read_line(AUTO_FILE) != "off",
+                                  lambda on: write_line(AUTO_FILE, "on" if on else "off")))
                 panel.append(row)
                 chosen, group = read_quality(), None
-                for key, name, note in QUALITY:
-                    b = Gtk.ToggleButton(focus_on_click=False, active=key == chosen)
+                for quality, name, note in QUALITY:
+                    b = Gtk.ToggleButton(focus_on_click=False, active=quality == chosen)
                     b.add_css_class("option")
                     if group:
                         b.set_group(group)
@@ -832,7 +1077,7 @@ def main():
                     line.append(label(name, xalign=0, hexpand=True))
                     line.append(label(note, "note"))
                     b.set_child(line)
-                    b.connect("toggled", lambda w, k=key: w.get_active() and write_line(QUALITY_FILE, k))
+                    b.connect("toggled", lambda w, k=quality: w.get_active() and write_line(QUALITY_FILE, k))
                     panel.append(b)
                 primary = button("連線", lambda: self.session("stream", read_quality()), "main", "go")
             panel.append(primary)
@@ -875,18 +1120,19 @@ def main():
 
         # Wi-Fi
         def wifi_page(self):
-            listing = box(gap=16)
+            listing = box(gap=20)
             scroll = Gtk.ScrolledWindow(vexpand=True, child=listing)
-            note = label("正在搜尋…", "dim", wrap=True, xalign=0)
-            self.page("Wi-Fi", note, scroll)
+            note = label("正在搜尋…", "state", wrap=True, xalign=0)
+            again = button("重新搜尋", self.wifi_page)
+            self.page("Wi-Fi", note, scroll, actions=[again])
+            again.grab_focus()
 
             def done(result):
                 ok, out = result
                 nets = parse_wifi(out) if ok else []
-                note.set_label("" if nets else out or "找不到 Wi-Fi")
+                note.set_label("點一下就能連線" if nets else out or "找不到 Wi-Fi")
                 for n in nets:
-                    text = f"{n['ssid']}　{n['band']}　{n['signal']}%" + ("　已連線" if n["active"] else "")
-                    listing.append(button(text, lambda n=n: self.wifi_join(n), *(["main"] if n["active"] else [])))
+                    listing.append(choice(n["ssid"], wifi_note(n), lambda n=n: self.wifi_join(n), *(["now"] if n["active"] else [])))
             self.background(lambda: run(["nmcli", "-t", "-f", "IN-USE,SIGNAL,FREQ,SECURITY,SSID",
                                          "device", "wifi", "list", "--rescan", "yes"]), done)
 
@@ -896,7 +1142,7 @@ def main():
             ssid = net["ssid"]
 
             def connect(password=None):
-                self.page("Wi-Fi", label(f"正在連線到 {ssid}…"), back=self.wifi_page)
+                self.page("Wi-Fi", label(f"正在連線到 {ssid}…", "state", xalign=0), back=self.wifi_page)
 
                 def work():
                     if password is None:
@@ -916,18 +1162,15 @@ def main():
                 self.background(work, done)
 
             def ask(note=""):
-                self.input_page(f"{ssid} 的密碼", note, "", connect, lambda t: len(t) >= 8, self.wifi_page)
+                self.input_page(f"{ssid} 的密碼", note, "", connect, lambda t: len(t) >= 8, self.wifi_page, "連線", secret=True)
             connect()
 
         # 主電腦
         def host_page(self):
             again = button("重新搜尋", self.host_page, "main")
-            row = box(False)
-            row.append(again)
-            row.append(button("手動輸入", self.host_input))
-            row.append(label("選好後會開始配對，請在主電腦的 Apollo 輸入畫面上的 PIN。已配對過會直接結束。",
-                             "dim", wrap=True, xalign=0, hexpand=True))
-            self.page("主電腦", row, self.finder(6), back=self.home)
+            self.page("主電腦", self.finder(6),
+                      label("選好後會開始配對，請在主電腦的 Apollo 輸入畫面上的 PIN。已配對過會直接結束。", "dim", wrap=True, xalign=0),
+                      actions=[button("手動輸入", self.host_input), again])
             again.grab_focus()
 
         def finder(self, limit, found=lambda: None):
@@ -955,13 +1198,9 @@ def main():
                     return
                 state.set_label("找到了，點一下就開始配對。")
                 for h in hosts[:limit]:
-                    b = button("", lambda h=h: self.choose_host(h["save"], h["address"]), "option", "found")
-                    line = box(False)
-                    line.append(label(h["name"], xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
                     using = read_line(HOST_FILE).lower() in (h["save"].lower(), h["address"])
-                    line.append(label(h["address"] + ("　目前使用" if using else ""), "note"))
-                    b.set_child(line)
-                    rows.append(b)
+                    rows.append(choice(h["name"], ("目前使用　" if using else "") + h["address"],
+                                       lambda h=h: self.choose_host(h["save"], h["address"]), "found"))
                 if not self.popup:
                     rows.get_first_child().grab_focus()
                 found()
@@ -975,72 +1214,106 @@ def main():
 
         def host_input(self):
             self.input_page("主電腦的 IP 位址或名稱",
-                            "按確定後會開始配對，請在主電腦的 Apollo 輸入畫面上的 PIN。已配對過會直接結束。",
-                            read_line(HOST_FILE), self.choose_host, valid_host, self.home)
+                            "按「配對」後，請在主電腦的 Apollo 輸入畫面上的 PIN。已配對過會直接結束。",
+                            read_line(HOST_FILE), self.choose_host, valid_host, self.home, "配對")
 
-        def input_page(self, title, note, text, accept, check, back):
+        def input_page(self, title, note, text, accept, check, back, done="確定", secret=False):
             entry = Gtk.Entry(text=text, hexpand=True)
-            entry.set_position(-1)
+            msg = label(note, "state", wrap=True, xalign=0)
 
             def ok():
                 if check(entry.get_text()):
                     accept(entry.get_text())
                 else:
-                    msg.set_label("輸入的內容不正確。")
-
-            msg = label(note, "dim", wrap=True, xalign=0)
-            row = box(False)
-            row.append(entry)
-            row.append(button("確定", ok, "main"))
-            pad = box(gap=14, valign=Gtk.Align.END, vexpand=True)
+                    msg.set_label("密碼至少要 8 個字。" if secret else "輸入的內容不正確。")
 
             def add(ch):
+                entry.delete_selection()
                 pos = entry.get_position()
                 entry.get_buffer().insert_text(pos, ch, -1)
                 entry.set_position(pos + 1)
+                if shift["on"] and not shift["lock"]:
+                    set_shift(False)
 
             def erase():
+                before = entry.get_text()
+                entry.delete_selection()
                 pos = entry.get_position()
-                if pos > 0:
+                if entry.get_text() == before and pos > 0:
                     entry.get_buffer().delete_text(pos - 1, 1)
+                    entry.set_position(pos - 1)
 
-            def layout(name):
-                while pad.get_first_child():
-                    pad.remove(pad.get_first_child())
-                for keys in KEYS[name]:
-                    line = box(False, gap=14, halign=Gtk.Align.CENTER)
-                    for ch in keys:
-                        line.append(button(ch, lambda ch=ch: add(ch), "key"))
-                    pad.append(line)
-                line = box(False, gap=14, halign=Gtk.Align.CENTER)
-                for other in KEYS:
-                    if other != name:
-                        line.append(button(other, lambda o=other: layout(o)))
-                line.append(button("空白鍵", lambda: add(" ")))
-                line.append(button("刪除", erase))
-                pad.append(line)
+            # 大寫：按一下只對下一個字有效，連按兩下鎖定
+            shift = {"on": False, "lock": False, "at": 0, "key": None, "letters": []}
 
-            layout("abc")
-            self.page(title, msg, row, pad, back=back)
+            def set_shift(on, lock=False):
+                shift.update(on=on, lock=lock)
+                shift["key"].set_label("大寫鎖定" if lock else "大寫")
+                (shift["key"].add_css_class if on else shift["key"].remove_css_class)("held")
+                for w, ch in shift["letters"]:
+                    w.set_label(ch.upper() if on else ch)
+
+            def press_shift():
+                now = time.monotonic()
+                double = shift["on"] and not shift["lock"] and now - shift["at"] < .4
+                shift["at"] = now
+                set_shift(double or not shift["on"], double)
+
+            pad = Gtk.Stack(hhomogeneous=True, vhomogeneous=True)
+            finish = []   # 兩頁各有一個確定鍵
+            for name, letters in (("abc", True), ("symbols", False)):
+                grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True, column_spacing=14, row_spacing=14, hexpand=True)
+                for what, col, row, width in key_layout(letters):
+                    if what == "shift":
+                        w = shift["key"] = key("大寫", press_shift, "word")
+                    elif what == "delete":
+                        w = key("刪除", erase, "word", repeat=True)
+                    elif what == "page":
+                        other = "symbols" if letters else "abc"
+                        w = key("符號" if letters else "ABC", lambda o=other: pad.set_visible_child_name(o), "word", on_release=True)
+                    elif what == "space":
+                        w = key("空白", lambda: add(" "), "word")
+                    elif what == "ok":
+                        w = key(done, ok, "main", on_release=True)
+                        finish.append(w)
+                    elif letters and what.isalpha():
+                        w = key(what, lambda ch=what: add(ch.upper() if shift["on"] else ch))
+                        shift["letters"].append((w, what))
+                    else:
+                        w = key(what, lambda ch=what: add(ch))
+                    grid.attach(w, col, row, width, 1)
+                pad.add_named(grid, name)
+
+            def changed(*_):
+                for w in finish:
+                    (w.remove_css_class if check(entry.get_text()) else w.add_css_class)("off")
+
+            row = box(False)
+            row.append(entry)
+            if secret:
+                row.append(switch("顯示密碼", True, entry.set_visibility))
+            area = box(gap=32, vexpand=True, valign=Gtk.Align.CENTER)
+            area.append(msg)
+            area.append(row)
+            self.page(title, area, pad, back=back)
+            entry.connect("changed", changed)
+            entry.connect("activate", lambda *_: ok())
+            changed()
             entry.grab_focus()
             entry.set_position(-1)
 
         # 檢查與電源
         def check_page(self):
-            view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
-                                left_margin=30, top_margin=30, wrap_mode=Gtk.WrapMode.WORD_CHAR)
-            view.get_buffer().set_text("檢查中…")
-            parts = [Gtk.ScrolledWindow(vexpand=True, child=view)]
+            summary = label("檢查中…", "state")
+            results = Gtk.Grid(column_homogeneous=True, column_spacing=20, row_spacing=16)
             row = box(False)
+            row.add_css_class("bar")
             version = "Phosphor 版本 " + (read_line("/etc/phosphor-version") or "?")
             info = label(version, "state", xalign=0, hexpand=True, wrap=True)
             row.append(info)
             if os.path.exists(INSTALLED):
-                auto = Gtk.ToggleButton(label="自動更新", focus_on_click=False, valign=Gtk.Align.CENTER,
-                                        active=read_line(UPDATE_FILE) != "off")
-                auto.add_css_class("auto")
-                auto.connect("toggled", lambda w: write_line(UPDATE_FILE, "on" if w.get_active() else "off"))
-                row.append(auto)
+                row.append(switch("自動更新", read_line(UPDATE_FILE) != "off",
+                                  lambda on: write_line(UPDATE_FILE, "on" if on else "off")))
                 start = lambda: self.background(
                     lambda: run(["systemctl", "--no-ask-password", "start", "surface-update.service"], timeout=None), lambda _: None)
                 action = button("檢查更新", start)
@@ -1062,10 +1335,24 @@ def main():
             else:
                 action = button("安裝到這台 Surface…", self.install_page)
                 row.append(action)
-            parts.append(row)
-            self.page("系統檢查", *parts)
+            self.page("系統檢查", Gtk.ScrolledWindow(vexpand=True, child=results), row, actions=[summary])
             action.grab_focus()
-            self.background(lambda: run(["surface-check"]), lambda r: view.get_buffer().set_text(r[1]))
+
+            def done(result):
+                items = parse_check(result[1])
+                bad = sum(state == "bad" for state, _, _ in items)
+                summary.set_label(f"{bad} 項需要注意" if bad else "全部正常" if items else "無法檢查：" + result[1][-80:])
+                for i, (state, name, note) in enumerate(items):
+                    card = box(False, gap=28)
+                    card.add_css_class("item")
+                    card.append(label("●", "dot", *([state] if state else [])))
+                    words = box(gap=2, valign=Gtk.Align.CENTER, hexpand=True)
+                    words.append(label(name, "name", xalign=0, ellipsize=Pango.EllipsizeMode.END))
+                    if note:
+                        words.append(label(note, "note", xalign=0, ellipsize=Pango.EllipsizeMode.END))
+                    card.append(words)
+                    results.attach(card, i % 2, i // 2, 1, 1)
+            self.background(lambda: run(["surface-check"]), done)
 
         # 安裝到內建硬碟。會清空硬碟，所以要勾選兩項、再到下一頁確認
         def install_page(self):
@@ -1166,19 +1453,15 @@ def main():
         def camera_page(self):
             picture = CameraView(vexpand=True, hexpand=True)
             note = label("正在啟動鏡頭…第一次使用會先從 Microsoft 下載 31 MB 的韌體。" if not os.path.exists(CAMERA_FIRMWARE)
-                         else "正在啟動鏡頭…", "dim", wrap=True, xalign=0, selectable=False)
-            row = box(False)
-            row.append(button("換鏡頭", lambda: self.next_camera("index")))
-            row.append(button("換大小", lambda: self.next_camera("size")))
-            row.append(button("換色彩", lambda: self.next_camera("color")))
-            self.page("鏡頭預覽", note, picture, row)
+                         else "正在啟動鏡頭…", "state", wrap=True, xalign=0, selectable=False)
+            row, choices = box(False, gap=20, homogeneous=True), {}
+            for what, name in (("index", "鏡頭"), ("size", "大小"), ("color", "色彩")):
+                b, choices[what] = tile(name, "…", lambda w=what: self.next_camera(w), "small")
+                row.append(b)
+            share = switch("傳到主電腦", read_line(SHARE_FILE) == "on", self.share_camera)
+            self.page("鏡頭", note, picture, row, actions=[share])
             cam = self.camera = {"picture": picture, "note": note, "names": [], "index": 0, "size": 0, "color": read_camera()[1],
-                                 "pipeline": None, "frames": 0, "since": 0, "pending": False, "tried": 0}
-
-            share = Gtk.ToggleButton(label="傳到主電腦", focus_on_click=False, active=read_line(SHARE_FILE) == "on")
-            share.add_css_class("auto")
-            share.connect("toggled", self.share_camera)
-            row.append(share)
+                                 "pipeline": None, "frames": 0, "since": 0, "pending": False, "tried": 0, "choices": choices}
             if os.path.exists(CAMERA_LIVE):
                 note.set_label("主電腦正在使用鏡頭，所以不能預覽。先關掉主電腦上使用鏡頭的程式，或按「傳到主電腦」停止。")
                 return
@@ -1210,8 +1493,7 @@ def main():
                     self.camera_failed(result or "找不到鏡頭。")
             self.background(work, done)
 
-        def share_camera(self, toggle):
-            on = toggle.get_active()
+        def share_camera(self, on):
             write_line(SHARE_FILE, "on" if on else "off")
             self.background(lambda: run(["systemctl", "--user", "start" if on else "stop",
                                          "surface-camera-share.service"]), lambda _: None)
@@ -1230,6 +1512,9 @@ def main():
                 source.set_property("saturation", CAMERA_COLORS[cam["color"]][1])
             cam.update(frames=0, shown=0, since=time.monotonic(), pending=False, picked=time.monotonic())
             run_id = cam["run"] = object()
+            cam["choices"]["index"].set_label("前鏡頭" if "CAMF" in name else "後鏡頭" if "CAMR" in name else name)
+            cam["choices"]["size"].set_label("%d × %d" % CAMERA_SIZES[cam["size"]])
+            cam["choices"]["color"].set_label(CAMERA_COLORS[cam["color"]][0])
 
             def show(w, h, data):
                 if self.camera is cam and cam["run"] is run_id:
@@ -1268,10 +1553,9 @@ def main():
                 cam["tried"] = 0
                 rate = (cam["frames"] - cam["shown"]) / max(now - cam["since"], .1)
                 cam["shown"], cam["since"] = cam["frames"], now
-                name = cam["names"][cam["index"]]
-                side = "前鏡頭（鏡像預覽）" if "CAMF" in name else "後鏡頭" if "CAMR" in name else name
                 w, h = cam.get("actual", (0, 0))
-                cam["note"].set_label(f"{side}　{w} × {h}　每秒 {rate:.0f} 張　色彩：{CAMERA_COLORS[cam['color']][0]}")
+                mirror = "　預覽像照鏡子，傳出去的方向是正常的" if "CAMF" in cam["names"][cam["index"]] else ""
+                cam["note"].set_label(f"實際 {w} × {h}　每秒 {rate:.0f} 張{mirror}")
             return True
 
         def next_camera(self, what):

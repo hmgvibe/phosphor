@@ -12,7 +12,7 @@ print("Connection terminated: -1", flush=True); log("error-dialog")
 time.sleep(999)
 EOF
 printf '#!/bin/sh\nexec /var/tmp/fake/moonlight "$@"\n' > $F/AppRun
-printf '#!/bin/sh\ncase "$*" in *max) echo 1000 ;; *"set 0") echo screen-off >> /var/tmp/fake/log ;; *-r*) echo screen-on >> /var/tmp/fake/log ;; esac\n' > $F/brightnessctl
+printf '#!/bin/sh\ncase "$*" in *max) echo 1000 ;; *get) echo 500 ;; *"set 0") echo screen-off >> /var/tmp/fake/log ;; *-r*) echo screen-on >> /var/tmp/fake/log ;; esac\n' > $F/brightnessctl
 cp /usr/local/bin/surface-ui $F/original; cp $F/original $F/surface-ui
 chmod 755 $F/*; chmod 666 $F/log
 mount --bind $F/AppRun /opt/moonlight/AppRun
@@ -61,11 +61,32 @@ echo AUTO-ENTER   # boot-test.sh 看到就截圖並按 Enter
 want find "start pair" 15
 [ "$(cat $C/host 2>/dev/null)" = VM-Test ] && echo auto_find_name=ok || echo "auto_find_name=fail 得到 $(cat $C/host 2>/dev/null)"
 kill $A; pkill -x moonlight; sleep 2; : > $F/log
-sed 's/BLANK_AFTER = 600/BLANK_AFTER = 15/' $F/original > $F/surface-ui   # 掛載的是同一個檔案，直接改內容
+sed 's/BLANK_AFTER = 600/BLANK_AFTER = 15/; s|^POWER = .*|POWER = "/var/tmp/fake/power"|' $F/original > $F/surface-ui   # 掛載的是同一個檔案，直接改內容
 echo 127.0.0.1 > $C/host; chown -R display: /home/display/.config
 host
 pkill -x surface-ui
 want connect "start stream" 40
+# 串流中：電量不足和調亮度都要疊在最上面顯示；接上電源就收起來
+as() { runuser -u display -- env HOME=/home/display XDG_RUNTIME_DIR="/run/user/$(id -u display)" WAYLAND_DISPLAY=wayland-1 "$@"; }
+toast() { # 名稱、區域、提示的底色、要不要看到、最多秒數
+  i=0; while [ $i -lt "$5" ]; do
+    n=$(as grim -t ppm -g "$2" - | python3 -c 'import sys; d = sys.stdin.buffer.read(); c = bytes.fromhex(sys.argv[1]); print(sum(d[i:i + 3] == c for i in range(len(d) % 3, len(d), 3)))' "$3")
+    if [ "$4" = yes ] && [ "$n" -gt 9000 ]; then echo "toast_$1=ok"; return; fi
+    if [ "$4" = no ] && [ "$n" -lt 100 ]; then echo "toast_$1=ok"; return; fi
+    sleep 1; i=$((i + 1))
+  done
+  echo "toast_$1=fail 相符的點 $n"
+}
+mkdir -p $F/power/BAT1; echo Discharging > $F/power/BAT1/status; echo 9 > $F/power/BAT1/capacity
+toast battery "968,56 800x120" 8c2f39 yes 30
+echo TOAST-SHOT; sleep 5   # boot-test.sh 看到就截圖
+echo Charging > $F/power/BAT1/status
+toast charging "968,56 800x120" 8c2f39 no 30
+(for i in 1 2 3 4 5 6 7 8; do as surface-brightness up; sleep .7; done) & B=$!   # 只顯示 1.5 秒，連按讓它留著
+toast brightness "868,1640 1000x130" 1d242c yes 5
+wait $B
+[ "$(cat $C/brightness)" = "500 1000" ] && echo brightness_saved=ok || echo "brightness_saved=fail 得到 $(cat $C/brightness)"
+toast brightness_gone "868,1640 1000x130" 1d242c no 8
 kill $H; touch $F/cut
 want offline "start stream,error-dialog" 10
 i=0; while pgrep -x moonlight >/dev/null && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done

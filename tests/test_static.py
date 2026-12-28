@@ -350,10 +350,55 @@ class Ui(unittest.TestCase):
         self.assertEqual(self.ui.wifi_text(nets), "Home　5 GHz　82%")
         self.assertEqual(self.ui.wifi_text([]), "未連線")
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(self.ui.battery_text(d), "關機、重新開機")
+            self.assertIsNone(self.ui.read_battery(d))
+            self.assertEqual(self.ui.battery_text(None), "關機、重新開機")
             self.ui.write_line(os.path.join(d, "BAT1", "capacity"), "86")
             self.ui.write_line(os.path.join(d, "BAT1", "status"), "Charging")
-            self.assertEqual(self.ui.battery_text(d), "電量 86%　充電中")
+            self.assertEqual(self.ui.read_battery(d), (86, "Charging"))
+            self.assertEqual(self.ui.battery_text((86, "Charging")), "電量 86%　充電中")
+            self.assertEqual(self.ui.battery_text((15, "Discharging")), "電量 15%")
+
+    def test_battery_alert(self):
+        alert, off, on = self.ui.BatteryAlert(), "Discharging", "Charging"
+        steps = [(50, off, None), (21, off, None), (20, off, 20), (19, off, None), (20, off, None), (10, off, 10), (9, off, None),
+                 (4, off, 4), (3, off, None), (3, on, "hide"), (4, off, 4), (18, on, "hide"), (18, off, 18), (18, "Full", "hide")]
+        for level, status, want in steps:   # 每一級只提醒一次，接上電源後重新計算
+            self.assertEqual(alert.step((level, status)), want, (level, status))
+        self.assertIsNone(alert.step(None))
+
+    def test_brightness_percent(self):
+        f = self.ui.brightness_percent
+        self.assertEqual((f("1000 1000"), f("10 1000"), f("0 1000"), f("5000 1000")), (100, 0, 0, 100))
+        self.assertTrue(30 < f("250 1000") < 70)
+        for bad in ("", "500", "5 0", "a b"):
+            self.assertIsNone(f(bad), bad)
+
+    def test_parse_check(self):
+        text = "[通過] 核心\n[問題] 沒有觸控裝置\n[通過] Wi-Fi 已連線\n       訊號 80%\n[資訊] 最高溫度 42 度\n雜訊"
+        self.assertEqual(self.ui.parse_check(text), [["on", "核心", ""], ["bad", "沒有觸控裝置", ""],
+                                                     ["on", "Wi-Fi 已連線", "訊號 80%"], ["", "最高溫度 42 度", "雜訊"]])
+        self.assertEqual(self.ui.parse_check("壞了"), [])
+        # surface-check 的每個標籤都要認得
+        script = (OVERLAY / "usr/local/bin/surface-check").read_text(encoding="utf-8")
+        for tag in re.findall(r"printf '(\[\S+\]) %s", script):
+            self.assertEqual(len(self.ui.parse_check(tag + " x")), 1, tag)
+
+    def test_keyboard(self):
+        chars = set()
+        for letters in (True, False):
+            used = {}
+            for what, col, row, width in self.ui.key_layout(letters):
+                self.assertTrue(what in ("shift", "delete", "page", "space", "ok") or len(what) == 1, what)
+                for c in range(col, col + width):
+                    self.assertNotIn((c, row), used, what)   # 按鍵不能重疊
+                    used[c, row] = what
+                    self.assertTrue(0 <= c < 20 and 0 <= row < 5)
+                if len(what) == 1:
+                    chars |= {what, what.upper()} if letters else {what}
+            self.assertTrue({"delete", "page", "space", "ok"} <= set(used.values()))
+            for row in (0, 4):
+                self.assertEqual(sum(r == row for _, r in used), 20)
+        self.assertEqual(chars, {chr(c) for c in range(33, 127)})   # 密碼可能用到的字都打得出來
 
     def test_camera_order(self):
         rear, front = "\\_SB_.PCI0.I2C3.CAMR", "\\_SB_.PCI0.I2C2.CAMF"
@@ -473,12 +518,42 @@ class Brightness(unittest.TestCase):
             fake.write_text('#!/bin/bash\necho "$*" >> calls\necho 1000\n', encoding="utf-8", newline="\n")
             fake.chmod(0o755)
             script = (OVERLAY / "usr/local/bin/surface-brightness").as_posix()
-            subprocess.run(["bash", "-c", 'cd "$1"; export PATH="$PWD:$PATH" XDG_RUNTIME_DIR=.\n'
+            subprocess.run(["bash", "-c", 'cd "$1"; export PATH="$PWD:$PATH" XDG_RUNTIME_DIR=. XDG_CONFIG_HOME=.\n'
                             'for a in on off off on on off up; do bash "$2" $a >/dev/null; done', "_", d, script], check=True)
             calls = pathlib.Path(d, "calls").read_text(encoding="utf-8").splitlines()
             off, on = "-q -c backlight -s set 0", "-q -c backlight -r"
             # 重複熄屏不能把 0 存成原本的亮度；熄屏時按音量鍵只會恢復
             self.assertEqual(calls, [off, on, off, on])
+
+    @unittest.skipUnless(shutil.which("bash"), "需要 bash")
+    def test_saved(self):
+        """調整後存進設定，開機時套用；沒存過或內容壞掉就不動，太暗會拉回最低值。"""
+        script = (OVERLAY / "usr/local/bin/surface-brightness").as_posix()
+        def go(*actions, saved=None):
+            with tempfile.TemporaryDirectory() as d:
+                fake = pathlib.Path(d, "brightnessctl")
+                fake.write_text('#!/bin/bash\ncase "${!#}" in max) echo 1000 ;; get) echo 420 ;; *) echo "$*" >> calls ;; esac\n',
+                                encoding="utf-8", newline="\n")
+                fake.chmod(0o755)
+                keep = pathlib.Path(d, "surface-display", "brightness")
+                if saved is not None:
+                    keep.parent.mkdir()
+                    keep.write_text(saved, encoding="utf-8", newline="\n")
+                subprocess.run(["bash", "-c", 'cd "$1"; s=$2; shift 2; export PATH="$PWD:$PATH" XDG_RUNTIME_DIR=. XDG_CONFIG_HOME=.\n'
+                                'for a in "$@"; do bash "$s" $a >/dev/null; done', "_", d, script, *actions], check=True)
+                calls = pathlib.Path(d, "calls")
+                return (calls.read_text(encoding="utf-8").splitlines() if calls.exists() else [],
+                        keep.read_text(encoding="utf-8") if keep.exists() else None,
+                        len(list(keep.parent.iterdir())) if keep.parent.exists() else 0)
+        calls, saved, files = go("up")
+        self.assertIn("set 5%+", calls[0])
+        self.assertEqual((saved, files), ("420 1000\n", 1))
+        self.assertEqual(go("restore", saved="420 1000\n")[0], ["-q -c backlight set 420"])
+        self.assertEqual(go("restore", saved="0 1000\n")[0], ["-q -c backlight set 10"])
+        self.assertEqual(go("restore", saved="99999 99999\n")[0], ["-q -c backlight set 1000"])
+        for bad in (None, "", "abc 1", "-5 1000"):
+            self.assertEqual(go("restore", saved=bad)[0], [], bad)
+        self.assertEqual(go("off", saved="420 1000\n")[1], "420 1000\n")   # 熄屏不能蓋掉存好的亮度
 
     @unittest.skipUnless(shutil.which("bash"), "需要 bash")
     def test_range(self):
@@ -491,7 +566,7 @@ echo "$*"
             fake.chmod(0o755)
             script = (OVERLAY / "usr/local/bin/surface-brightness").as_posix()
             for way, sign in (("up", 1), ("down", -1)):
-                out = subprocess.run(["bash", "-c", 'cd "$1"; PATH="$PWD:$PATH" bash "$2" "$3"', "_", d, script, way],
+                out = subprocess.run(["bash", "-c", 'cd "$1"; XDG_CONFIG_HOME=. PATH="$PWD:$PATH" bash "$2" "$3"', "_", d, script, way],
                                      capture_output=True, text=True, check=True).stdout
                 m = re.search(r"-e(\d+) -n(\d+) set (\d+)%([+-])", out)
                 exp, low, step = int(m[1]), int(m[2]), int(m[3])

@@ -55,6 +55,8 @@ fonts-noto-cjk
 # 觸控介面
 python3-gi
 gir1.2-gtk-4.0
+libgtk4-layer-shell0   # 低電量和亮度提示要疊在全螢幕串流上
+gir1.2-gtk4layershell-1.0
 # 鏡頭預覽（驅動另外編譯，libcamera 用 backports 的新版，見 provision.sh）
 gstreamer1.0-plugins-base
 gir1.2-gstreamer-1.0
