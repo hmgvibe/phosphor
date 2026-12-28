@@ -1,0 +1,8 @@
+[Unit]
+Description=用內建硬碟的空白空間建立資料碟（只由畫面上的按鈕啟動）
+ConditionPathExists=/etc/phosphor-installed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/surface-disk create
+ExecStartPost=/usr/bin/systemctl --no-block restart surface-disk.service

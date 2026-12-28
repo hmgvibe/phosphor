@@ -8,7 +8,7 @@ polkit.addRule(function (action, subject) {
   }
   if (action.id === "org.freedesktop.systemd1.manage-units" &&
       ["surface-camera.service", "surface-install.service", "surface-update.service",
-       "surface-update-apply.service"].indexOf(action.lookup("unit")) >= 0 && action.lookup("verb") === "start") {
+       "surface-update-apply.service", "surface-disk-create.service"].indexOf(action.lookup("unit")) >= 0 && action.lookup("verb") === "start") {
     return polkit.Result.YES;
   }
   return polkit.Result.NOT_HANDLED;

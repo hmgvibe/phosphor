@@ -211,6 +211,36 @@ def install_progress(line):
     return (min(100, int(done)) / 100 if done.isdigit() else None), text
 
 
+DISK_STATUS = "/run/surface-disk/status"        # surface-disk：資料碟正在分享時才有
+DISK_ERROR = "/run/surface-disk-error"          # 建立資料碟失敗的原因
+DISK_PASSWORD = os.path.join(CONF, "disk-password")
+DISK_NAME = "surface-display.local"
+
+
+def disk_state(line):
+    """資料碟狀態檔的一行 JSON，回傳 (狀態, 主畫面的簡短說明, 完整說明)。空間用和 Windows 一樣的算法。"""
+    try:
+        got = json.loads(line)
+        if got["state"] == "on":
+            free, total = got["free"] / (1 << 30), got["total"] / (1 << 30)
+            return "on", f"剩 {free:.0f} GB", f"剩 {free:.0f} GB，共 {total:.0f} GB"
+        return "error", "有問題", got.get("text") or "資料碟無法使用。"
+    except (ValueError, KeyError, TypeError):
+        return "", "給主電腦存檔", ""
+
+
+def own_address(host):
+    """主電腦要用哪個位址連到這台 Surface。不會真的送出資料。"""
+    for address in host_addresses(host)[:1] if host else []:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((address, 9))
+                return s.getsockname()[0]
+        except OSError:
+            pass
+    return ""
+
+
 MDNS = ("224.0.0.251", 5353)
 NVSTREAM = "_nvstream._tcp.local"   # Apollo 廣播自己時用的服務名稱
 
@@ -969,6 +999,8 @@ def main():
                     low = battery and battery[0] <= BatteryAlert.LEVELS[0] and battery[1] == "Discharging"
                     (live["power"].add_css_class if low else live["power"].remove_css_class)("low")
                     live["camera"].set_label(camera_text())
+                    if "disk" in live:
+                        live["disk"].set_label(disk_state(read_line(DISK_STATUS))[1])
                     self.show_notice()
                 self.background(work, done)
             return True
@@ -1002,12 +1034,14 @@ def main():
             page.append(middle)
 
             tiles = box(False, gap=28, homogeneous=True, margin_start=EDGE)
+            disk = [("disk", "硬碟", disk_state(read_line(DISK_STATUS))[1], self.disk_page)] if os.path.exists(INSTALLED) else []
             for name_id, name, note, action in (
                     ("wifi", "Wi-Fi", "正在確認…", self.wifi_page),
                     ("host", "主電腦", read_line(HOST_FILE) or "還沒設定", self.host_page),
                     ("moonlight", "Moonlight", "選擇程式和設定", lambda: self.session("open")),
                     ("camera", "鏡頭", camera_text(), self.camera_page),
-                    ("check", "系統檢查", "解碼、觸控、資源", self.check_page),
+                    *disk,
+                    ("check", "系統檢查", "版本、更新" if disk else "解碼、觸控、資源", self.check_page),
                     ("power", "電源", "關機、重新開機", self.power_popup)):
                 b, live[name_id] = tile(name, note, action)
                 tiles.append(b)
@@ -1359,6 +1393,94 @@ def main():
                     results.attach(card, i % 2, i // 2, 1, 1)
             self.background(lambda: run(["surface-check"]), done)
 
+        # 硬碟：把內建硬碟沒用到的空間變成主電腦的網路磁碟機，由 surface-disk 處理
+        def disk_page(self):
+            area = box(gap=28, margin_top=24)
+            state = label("正在檢查硬碟…", "state", wrap=True, xalign=0)
+            area.append(state)
+            self.page("硬碟", area)
+            alive = lambda: bool(area.get_root())
+
+            def ready():
+                """資料碟可以用了：列出連線方法。"""
+                area.remove(state)
+                cells = {}
+                for key_id, name, text in (
+                        ("path", "位置", f"\\\\{DISK_NAME}\\Surface"), ("ip", "找不到時改用", "正在確認…"),
+                        ("user", "使用者名稱", "display"), ("password", "密碼", read_line(DISK_PASSWORD)),
+                        ("space", "空間", disk_state(read_line(DISK_STATUS))[2])):
+                    card = box(False, gap=28)
+                    card.add_css_class("item")
+                    card.append(label(name, "note", xalign=0, width_chars=14))
+                    cells[key_id] = label(text, "name", xalign=0, hexpand=True)
+                    card.append(cells[key_id])
+                    area.append(card)
+                area.append(label("在主電腦的檔案總管對「本機」按右鍵，選「連線網路磁碟機」，填入上面的位置，並勾選「使用不同的認證連線」。\n"
+                                  "Surface 要開著才能使用。重新安裝 Phosphor 會清空這個硬碟，更新則不會。", "state",
+                                  wrap=True, xalign=0, margin_top=20))
+                host = read_line(HOST_FILE)
+
+                def found(address):
+                    if alive():
+                        cells["ip"].set_label(f"\\\\{address}\\Surface" if address else "找不到主電腦，請先開機")
+                self.background(lambda: own_address(host), found)
+
+                def refresh():
+                    if alive():
+                        cells["space"].set_label(disk_state(read_line(DISK_STATUS))[2])
+                    return alive()
+                GLib.timeout_add_seconds(5, refresh)
+
+            def wait(left):
+                """等分享服務啟動。"""
+                if not alive():
+                    return False
+                kind, _, text = disk_state(read_line(DISK_STATUS))
+                if kind == "on":
+                    ready()
+                    return False
+                if kind == "error" or not left:
+                    state.set_label(text or "資料碟還沒準備好，請稍後再打開這一頁。")
+                    return False
+                GLib.timeout_add(1000, lambda: wait(left - 1))
+                return False
+
+            def created(result):
+                if not alive():
+                    return
+                if result[0]:
+                    wait(30)
+                else:
+                    state.set_label(read_line(DISK_ERROR) or result[1][-200:] or "無法建立資料碟。")
+
+            def done(result):
+                if not alive():
+                    return
+                try:
+                    got = json.loads(result[1])
+                    data, space = got["data"], got["space"] / (1 << 30)
+                except (ValueError, KeyError, TypeError):
+                    state.set_label(result[1][-200:] or "無法檢查硬碟。")
+                    return
+                if data:
+                    wait(15)
+                    return
+                if space < 4:
+                    state.set_label("內建硬碟沒有足夠的空白空間。")
+                    return
+                state.set_label(f"內建硬碟還有 {space:.0f} GB 沒有使用。\n"
+                                "建立資料碟後，主電腦會多一個可以存檔的網路磁碟機。系統、Wi-Fi、配對和設定都不會改變。")
+
+                def create():
+                    area.remove(go)
+                    state.set_label("正在建立資料碟，請不要關機…")
+                    self.background(lambda: run(["systemctl", "--no-ask-password", "start", "surface-disk-create.service"],
+                                                timeout=None), created)
+                go = button(f"建立 {space:.0f} GB 資料碟", create, "main", "go")
+                area.append(go)
+                go.grab_focus()
+            self.background(lambda: run(["/usr/local/sbin/surface-disk", "info"]), done)
+
         # 安裝到內建硬碟。會清空硬碟，所以要勾選兩項、再到下一頁確認
         def install_page(self):
             state = label("正在檢查內建硬碟…", "state", wrap=True, xalign=0)
@@ -1376,6 +1498,7 @@ def main():
                 state.set_label(f"內建硬碟：{target['model']}　{target['gb']} GB\n目前內容：{target['content']}")
                 area.append(label("整個內建硬碟會被清空，包括 Windows 和裡面所有檔案，無法復原。", "warn", wrap=True, xalign=0))
                 area.append(label("這支隨身碟上的系統、Wi-Fi、配對和設定會照現在的樣子搬過去。隨身碟不會改動。\n"
+                                  "系統會占用 8 GB，其餘空間會變成主電腦可以使用的資料碟。\n"
                                   "需要幾分鐘，請接上電源，過程中不要關機或拔掉隨身碟。", "state", wrap=True, xalign=0))
                 go = button("下一步", lambda: self.install_confirm(target), "choice", "danger")
                 go.set_sensitive(False)

@@ -1,0 +1,232 @@
+#!/usr/bin/python3
+"""把內建硬碟沒用到的空間變成主電腦的網路磁碟機（SMB，由核心的 ksmbd 提供）。
+用法：surface-disk info       顯示資料碟和剩餘空間，不改動任何東西
+      surface-disk create     在最後一個分割區後面建立資料碟；由 surface-disk-create.service 執行
+      surface-disk serve      掛載並分享；由 surface-disk.service 執行
+      surface-disk password   第一次使用時產生密碼（以 display 身分執行）
+只有設定好的主電腦能連，而且要輸入密碼。更新系統不會動到資料碟。"""
+import importlib.machinery, importlib.util, json, os, re, secrets, shutil, signal, subprocess, sys, threading, time
+
+INSTALLED = "/etc/phosphor-installed"
+NAME, SHARE, USER = "phosphor-data", "Surface", "display"
+MOUNT = "/srv/surface"
+FILES = MOUNT + "/files"          # 分享的是子資料夾，才不會看到 lost+found
+RUN = "/run/surface-disk"
+ERROR = "/run/surface-disk-error"  # 建立失敗的原因，給主畫面顯示
+BLOCK = "/sys/class/block"
+BEFORE = "/var/lib/surface/partitions-before"
+LINUX = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+MIB = 1 << 20
+MIN = 4 << 30
+LETTERS = "abcdefghjkmnpqrstuvwxyz23456789"   # 去掉容易看錯的 i、l、o、0、1
+PASSWORD = re.compile(r"[a-z0-9]{4}(-[a-z0-9]{4}){2}")
+
+CONFIG = f"""[global]
+netbios name = SURFACE
+server string = Surface
+server signing = mandatory
+map to guest = never
+restrict anonymous = 2
+max connections = 16
+[{SHARE}]
+path = {FILES}
+read only = no
+valid users = {USER}
+force user = {USER}
+force group = {USER}
+create mask = 0644
+directory mask = 0755
+vfs objects = streams_xattr
+"""
+
+
+class Problem(Exception):
+    """可以直接給使用者看的錯誤。"""
+
+
+def sh(*args, stdin=None, check=True):
+    p = subprocess.run(args, input=stdin, capture_output=True, text=True)
+    if check and p.returncode:
+        raise Problem(f"{args[0]} 失敗：{(p.stderr or p.stdout).strip()[-200:]}")
+    return p.stdout
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
+
+
+def write(path, text, mode=0o644):
+    with open(os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(path + ".new", path)
+
+
+def layout():
+    """回傳 (硬碟名稱, 資料碟名稱或空字串, 空白處的起點, 空白處的大小)，單位是位元組。"""
+    if not os.path.exists(INSTALLED):
+        raise Problem("系統還沒有安裝在內建硬碟。")
+    root = sh("findmnt", "-no", "SOURCE", "/").strip()
+    disk = sh("lsblk", "-no", "PKNAME", root).split()[0]
+    parts = {}
+    for line in sh("lsblk", "-nro", "NAME,PARTLABEL", "/dev/" + disk).splitlines():
+        name, _, label = line.partition(" ")
+        if name != disk:
+            parts[name] = label.strip()
+    if parts.get(root.rsplit("/", 1)[-1]) not in ("phosphor-a", "phosphor-b"):
+        raise Problem("這個硬碟不是由 Phosphor 分割的，不能建立資料碟。")
+    # sysfs 的單位固定是 512 位元組
+    end = max(int(read(f"{BLOCK}/{p}/start")) + int(read(f"{BLOCK}/{p}/size")) for p in parts) * 512
+    start = (end + MIB - 1) // MIB * MIB
+    size = int(read(f"{BLOCK}/{disk}/size")) * 512 - start - MIB   # 最後 1 MB 留給分割表備份
+    data = [p for p, label in parts.items() if label == NAME]
+    return disk, data[0] if data else "", start, max(0, size)
+
+
+def info():
+    disk, data, _, size = layout()
+    print(json.dumps({"disk": disk, "data": data, "space": 0 if data else size}))
+
+
+def create():
+    disk, data, start, size = layout()
+    if data:
+        raise Problem("已經有資料碟了。")
+    if size < MIN:
+        raise Problem("硬碟沒有足夠的空白空間。")
+    dev = "/dev/" + disk
+    os.makedirs(os.path.dirname(BEFORE), exist_ok=True)
+    write(BEFORE, sh("sfdisk", "-d", dev))
+    sector = int(read(f"{BLOCK}/{disk}/queue/logical_block_size"))
+    # 只在最後面加一個分割區，現有的分割區都不改
+    sh("sfdisk", "-q", "--append", "--no-reread", "--no-tell-kernel", dev,
+       stdin=f'start={start // sector}, type={LINUX}, name="{NAME}"\n')
+    line = [x for x in sh("sfdisk", "-d", dev).splitlines() if f'name="{NAME}"' in x]
+    part = line[0].split()[0] if len(line) == 1 else ""
+    number = re.sub(r".*\D", "", part)
+    if not number:
+        raise Problem("建立資料碟後找不到它，請重新開機再試。")
+    try:
+        sh("partx", "-a", "-n", number, dev)
+        sh("udevadm", "settle", check=False)
+        sh("wipefs", "-qa", part)
+        sh("mkfs.ext4", "-q", "-F", "-L", "surface-data", "-m", "0", part)
+    except Problem:
+        sh("partx", "-d", "-n", number, dev, check=False)   # 還原，才能再試一次
+        sh("sfdisk", "-q", "--no-reread", "--no-tell-kernel", "--delete", dev, number, check=False)
+        raise
+    sh("udevadm", "settle", check=False)
+    print(f"已建立資料碟 {part}")
+
+
+def load_share():
+    """沿用鏡頭服務裡查詢主電腦、回答網路名稱的程式。"""
+    path = "/usr/local/bin/surface-camera-share"
+    loader = importlib.machinery.SourceFileLoader("surface_camera_share", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("surface_camera_share", loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(mod)
+    return mod
+
+
+def password_file():
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "surface-display", "disk-password")
+
+
+def new_password():
+    path = password_file()
+    if not PASSWORD.fullmatch(read(path)):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write(path, "-".join("".join(secrets.choice(LETTERS) for _ in range(4)) for _ in range(3)) + "\n", 0o600)
+
+
+def firewall(addresses):
+    """只讓這些位址連到分享。"""
+    rules = "flush set inet filter disk_clients\n"
+    if addresses:
+        rules += f"add element inet filter disk_clients {{ {', '.join(sorted(addresses))} }}\n"
+    sh("nft", "-f", "-", stdin=rules)
+
+
+def status(**what):
+    write(RUN + "/status", json.dumps(what, ensure_ascii=False) + "\n")
+
+
+def serve():
+    _, data, _, _ = layout()
+    if not data:
+        print("還沒有資料碟")
+        return
+    part = "/dev/" + data
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    os.makedirs(MOUNT, exist_ok=True)
+    server = None
+    try:
+        if not os.path.ismount(MOUNT):
+            subprocess.run(["e2fsck", "-p", part])   # 不正常關機後修復；掛載失敗才算錯誤
+            sh("mount", "-t", "ext4", "-o", "noatime,nodev,nosuid,noexec", part, MOUNT)
+        os.makedirs(FILES, exist_ok=True)
+        shutil.chown(FILES, USER, USER)
+        sh("runuser", "-u", USER, "--", sys.argv[0], "password")
+        secret = read(password_file())
+        if not PASSWORD.fullmatch(secret):
+            raise Problem("無法建立密碼。")
+        conf, users = RUN + "/ksmbd.conf", RUN + "/users"
+        write(conf, CONFIG)
+        write(users, "", 0o600)
+        sh("ksmbd.adduser", "-C", conf, "-P", users, "-a", "-p", secret, USER)
+        sh("modprobe", "ksmbd")
+        firewall([])
+        share = load_share()
+        ui = share.ui
+        server = subprocess.Popen(["ksmbd.mountd", "-n", "-C", conf, "-P", users])
+        threading.Thread(target=share.multicast, daemon=True, args=(
+            ui.MDNS, lambda d, p: share.mdns_reply(d, share.NAME, share.my_address(p[0])))).start()
+        host, allowed, checked = "", set(), 0
+        while server.poll() is None:
+            now = ui.read_line(ui.HOST_FILE)
+            if now != host or time.monotonic() - checked > 60 or not allowed:
+                found = set(ui.host_addresses(now)) if ui.valid_host(now) else set()
+                checked = time.monotonic()
+                # 主電腦暫時查不到時沿用原本的位址；換了一台就一定要換掉
+                if (found or now != host) and found != allowed:
+                    firewall(found)
+                    allowed = found
+                host = now
+            use = shutil.disk_usage(MOUNT)
+            status(state="on", free=use.free, total=use.total)
+            time.sleep(5)
+        raise Problem("分享服務停止了。")
+    except Problem as e:
+        status(state="error", text=str(e))
+        time.sleep(3)
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if server:
+            sh("ksmbd.control", "-s", check=False)
+            try:
+                server.wait(8)
+            except subprocess.TimeoutExpired:
+                server.kill()
+        sh("umount", MOUNT, check=False)
+
+
+def main(mode):
+    if mode == "create" and os.path.exists(ERROR):
+        os.remove(ERROR)
+    try:
+        {"info": info, "create": create, "serve": serve, "password": new_password}[mode]()
+    except KeyError:
+        sys.exit(__doc__)
+    except Problem as e:
+        if mode == "create":
+            write(ERROR, str(e) + "\n")
+        sys.exit(str(e))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "")

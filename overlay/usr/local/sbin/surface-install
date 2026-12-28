@@ -8,6 +8,7 @@ export LC_ALL=C.UTF-8
 SYS=${SYS:-/sys} RUN=${RUN:-/run} ETC=${ETC:-/etc}
 WORK=$RUN/surface-install
 MIN_GB=20
+ROOT_MB=3840   # 每個系統區；加上開機分割區剛好 8 GB，其餘都是資料碟，見 surface-disk
 stage="檢查"
 mode=${1:-}
 
@@ -45,6 +46,7 @@ info() {
   find_target
   fs=$(lsblk -nro FSTYPE,LABEL,PARTTYPE "$disk")
   case $fs in
+    *surface-data*) content="先前安裝的 Phosphor，以及資料碟裡的檔案" ;;
     *BitLocker*) content="Windows（BitLocker 加密）" ;;
     *ntfs*|*ebd0a0a2-b9e5-4433-87c0-68b6b72699c7*) content="Windows 或其他資料" ;;
     *surface-root*) content="先前安裝的 Phosphor" ;;
@@ -84,7 +86,7 @@ copy_system() { # 顯示進度的複製
 }
 
 run() {
-  local request want uuid_a uuid_b esp_id slot root_mb k old
+  local request want uuid_a uuid_b esp_id slot used k old
   request="$RUN/user/$(id -u display)/surface-install"
   want=$(head -c 200 "$request" 2>/dev/null || true)
   rm -f "$request"
@@ -92,6 +94,8 @@ run() {
   find_target
   [ -n "$want" ] && [ "$want" = "$id" ] || die "畫面上確認的硬碟和實際的不同，沒有安裝。"
   check_ready
+  used=$(df -BM --output=used / | tail -1 | tr -dc 0-9)
+  [ "$used" -le $((ROOT_MB - 900)) ] || die "隨身碟上的系統占用 ${used} MB，放不進內建硬碟的系統區。"
 
   stage="清空內建硬碟"
   status 1 "正在清空內建硬碟"
@@ -100,16 +104,15 @@ run() {
   wipefs -qaf "$disk"
   blkdiscard -f "$disk" 2>/dev/null || true
   # 兩個一樣大的系統區，更新時輪流使用，見 surface-slot
-  root_mb=$(((size / 1048576 - 1024) / 2))
-  [ "$root_mb" -le 16384 ] || root_mb=16384
   sfdisk -q --wipe always "$disk" <<EOF
 label: gpt
 size=512MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="phosphor-esp"
-size=${root_mb}MiB, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name="phosphor-a"
-size=${root_mb}MiB, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name="phosphor-b"
+size=${ROOT_MB}MiB, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name="phosphor-a"
+size=${ROOT_MB}MiB, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name="phosphor-b"
+type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="phosphor-data"
 EOF
   udevadm settle
-  for d in "$disk" "${disk}p1" "${disk}p2" "${disk}p3"; do blockdev --setrw "$d"; done
+  for d in "$disk" "${disk}p1" "${disk}p2" "${disk}p3" "${disk}p4"; do blockdev --setrw "$d"; done
   # 一定要用新的識別碼，隨身碟還插著時才不會認錯
   uuid_a=$(cat /proc/sys/kernel/random/uuid)
   uuid_b=$(cat /proc/sys/kernel/random/uuid)
@@ -118,6 +121,7 @@ EOF
   esp_id=${esp_id:0:4}-${esp_id:4:4}
   mkfs.ext4 -q -F -L surface-root -U "$uuid_a" -m 1 -O ^metadata_csum_seed,^orphan_file "${disk}p2"
   mkfs.ext4 -q -F -L surface-root -U "$uuid_b" -m 1 -O ^metadata_csum_seed,^orphan_file "${disk}p3"
+  mkfs.ext4 -q -F -L surface-data -m 0 "${disk}p4"
 
   stage="複製系統"
   mkdir -p "$WORK/old" "$WORK/new"

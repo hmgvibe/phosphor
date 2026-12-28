@@ -98,6 +98,18 @@ touch /root/write-test && echo write=ok
 /usr/local/sbin/surface-install info || echo again=refused
 cat /etc/phosphor-installed; echo "slot=$(/usr/local/sbin/surface-slot where)"
 getcap /usr/bin/ping
+echo "sizes=$(lsblk -bnro PARTLABEL,SIZE /dev/nvme0n1 | awk 'NF == 2 {printf "%s:%d ", $1, $2 / 1048576}')"
+disk_on() { for i in $(seq 1 30); do grep -q '"on"' /run/surface-disk/status 2>/dev/null && { echo "$1=ok"; return; }; sleep 1; done; echo "$1=fail"; journalctl -u surface-disk.service -u surface-disk-create.service --no-pager -n 25; }
+disk_on disk_installed
+# 改成舊版安裝的樣子（沒有資料碟），再用畫面上的按鈕所啟動的服務建立
+systemctl stop surface-disk.service; mountpoint -q /srv/surface && echo unmount=fail || echo unmount=ok
+sfdisk -q --no-reread --no-tell-kernel --delete /dev/nvme0n1 4; partx -d -n 4 /dev/nvme0n1; udevadm settle
+runuser -u display -- /usr/local/sbin/surface-disk info
+before=$(sfdisk -d /dev/nvme0n1 | grep -E 'phosphor-(esp|a|b)"')
+runuser -u display -- systemctl --no-ask-password start surface-disk-create.service && echo create=ok || echo create=fail
+[ "$before" = "$(sfdisk -d /dev/nvme0n1 | grep -E 'phosphor-(esp|a|b)"')" ] && echo others_same=ok
+disk_on disk_created
+runuser -u display -- systemctl --no-ask-password start surface-disk-create.service && echo create_again=fail || echo create_again=refused
 systemctl --failed --no-legend
 echo SECOND-END
 EOF
@@ -115,7 +127,7 @@ tr -d '\r' < "$OUT/install.txt" | sed -n '/^root=/,$p'
 
 echo "== 拿掉 USB，從內建硬碟開機"
 boot "$OUT/installed.txt" "$W/second.sh"
-wait_for "$OUT/installed.txt" SECOND-END 120 || true
+wait_for "$OUT/installed.txt" SECOND-END 260 || true
 keys shot:installed || true
 kill "$QPID" 2>/dev/null || true; wait "$QPID" 2>/dev/null || true
 QPID=
@@ -151,12 +163,20 @@ get() {
   journalctl -u surface-update.service --no-pager -n 5
 }
 apply() { sync; runuser -u display -- systemctl --no-ask-password start surface-update-apply.service; }
+share() { # 等外面的測試存取資料碟
+  for i in $(seq 1 60); do nft list set inet filter disk_clients | grep -q 10.0.2.2 && grep -q '"on"' /run/surface-disk/status && break; sleep 1; done
+  echo "disk_clients=$(nft list set inet filter disk_clients | grep -o 'elements.*')"
+  echo "$1 $(cat /home/display/.config/surface-display/disk-password)"
+}
 case $((now - v)) in
   0) if [ -e /var/lib/surface/update-ready ]; then   # 沒有按更新，平常重新開機要維持原本的版本
        echo "still_old ready=$(( $(cat /var/lib/surface/update-ready) - v ))"
        echo NOTICE-READY; sleep 25; apply; exit
      fi
-     sleep 5; echo keep-me > /home/display/.config/surface-display/marker; echo mid=$(cat /etc/machine-id); get good; sync; systemctl reboot ;;
+     sleep 5; echo 10.0.2.2 > /home/display/.config/surface-display/host; chown display: /home/display/.config/surface-display/host
+     share DISK-READY; for i in $(seq 1 90); do [ -e /srv/surface/files/finished ] && break; sleep 1; done
+     ls -ln /srv/surface/files; journalctl -u surface-disk.service --no-pager -n 15
+     echo keep-me > /home/display/.config/surface-display/marker; echo mid=$(cat /etc/machine-id); get good; sync; systemctl reboot ;;
   1) if [ -e /var/lib/surface/update-pending ] || [ -e /var/lib/surface/update-failed ]; then
        for i in $(seq 1 20); do [ -e /var/lib/surface/update-failed ] && break; sleep 1; done
        echo "rolled_back failed=$(( $(cat /var/lib/surface/update-failed) - v )) slot=$(/usr/local/sbin/surface-slot where)"
@@ -167,6 +187,7 @@ case $((now - v)) in
        for i in $(seq 1 120); do [ "$(/usr/local/sbin/surface-slot where)" = "b b " ] && break; sleep 1; done
        sleep 2; echo "confirmed=$(/usr/local/sbin/surface-slot where)"
        echo "done=$(( $(cat /var/lib/surface/update-done) - v ))"; [ -e /run/surface-update/trial ] || echo trial_gone=ok
+       share DISK-AGAIN; echo "disk_kept=$(sha256sum < /srv/surface/files/test.bin | cut -c1-64)"
        get bad; apply
      fi ;;
   2) echo "bad version is running" ;;
@@ -174,13 +195,27 @@ esac
 EOF
 # 平常是 5 分鐘；正常的版本 60 秒就會確認，所以 100 秒足夠分辨
 drop=$(printf '[Service]\nEnvironment=PHOSPHOR_TRIAL_LIMIT=100\n' | base64 -w0)
-NIC=user
+NIC=user,hostfwd=tcp:127.0.0.1:1445-:445
+smb() { # 密碼、指令。和 Windows 11 一樣要求簽章
+  timeout 60 smbclient //127.0.0.1/Surface -p 1445 -U "display%$1" -m SMB3 --option='client signing=required' -c "$2" 2>&1
+}
+head -c 60000000 /dev/urandom > "$W/test.bin"
 boot "$OUT/update.txt" "$W/third.sh" -smbios "type=11,value=io.systemd.credential.binary:systemd.unit-dropin.surface-update-confirm.service=$drop"
+if wait_for "$OUT/update.txt" DISK-READY 240; then
+  sleep 1; pw=$(tr -d '\r' < "$OUT/update.txt" | sed -n 's/^DISK-READY //p' | head -1)
+  {
+    smb wrong-wrong-wron 'ls' && echo wrong_password=fail || echo wrong_password=refused
+    smb '' 'ls' && echo no_password=fail || echo no_password=refused
+    smb "$pw" "lcd $W; put test.bin; mkdir 資料夾; get test.bin back.bin; ls" && cmp "$W/test.bin" "$W/back.bin" && echo transfer=ok || echo transfer=fail
+    smb "$pw" "lcd $W; put vars.fd finished" > /dev/null || true
+  } > "$OUT/disk.txt" 2>&1
+  cat "$OUT/disk.txt"
+fi
 if wait_for "$OUT/update.txt" NOTICE-READY 300; then sleep 18; keys shot:notice || true; fi
 wait_for "$OUT/update.txt" UPDATE-END 720 || true
 kill "$QPID" 2>/dev/null || true; wait "$QPID" 2>/dev/null || true
 QPID=
-tr -d '\r' < "$OUT/update.txt" | grep -aE '^(BOOT|update_|mid=|marker=|confirmed=|rolled_back|still_old|done=|trial|bad version|UPDATE)|surface-update' || true
+tr -d '\r' < "$OUT/update.txt" | grep -aE '^(BOOT|disk_|update_|mid=|marker=|confirmed=|rolled_back|still_old|done=|trial|bad version|UPDATE)|surface-update' || true
 [ "$(tr -d '\r' < "$OUT/update.txt" | grep -a '^mid=' | sort -u | wc -l)" = 1 ] || { echo "沒有通過：更新後 machine-id 改變" >&2; badid=1; }
 
 for n in check install1 install2 install3 install4 install5 installed notice; do
@@ -206,6 +241,12 @@ check installed 'write=ok'
 check installed 'again=refused'
 check installed 'slot=a a'
 [ -z "${badid:-}" ] || bad=1
+check installed 'sizes=.*phosphor-esp:512 phosphor-a:3840 phosphor-b:3840 phosphor-data:1[0-9]{4} '
+for t in disk_installed unmount create others_same disk_created; do check installed "$t=ok"; done
+check installed 'create_again=refused'
+for t in wrong_password=refused no_password=refused transfer=ok; do check disk "$t"; done
+check update 'disk_clients=.*10.0.2.2'
+check update "disk_kept=$(sha256sum < "$W/test.bin" | cut -c1-64)"
 check update 'BOOT version=0 root=/dev/nvme0n1p2 slot=a a'
 check update 'update_good .*"ready"'
 check update 'still_old ready=1'

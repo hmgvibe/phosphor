@@ -1,0 +1,16 @@
+[Unit]
+Description=把資料碟分享給主電腦（沒有資料碟就直接結束）
+ConditionPathExists=/etc/phosphor-installed
+After=NetworkManager.service nftables.service
+
+[Service]
+ExecStart=/usr/local/sbin/surface-disk serve
+Environment=XDG_CONFIG_HOME=/home/display/.config PYTHONUNBUFFERED=1
+RuntimeDirectory=surface-disk
+KillMode=mixed
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

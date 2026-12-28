@@ -124,7 +124,7 @@ class Install(unittest.TestCase):
                 (d / sub).mkdir(parents=True)
             put = lambda name, text: (d / name).write_text(text, encoding="utf-8", newline="\n")
             fakes = {n: f'echo "{n} $*" >> "$LOG"; exit 1' for n in self.DANGER}
-            fakes |= {"findmnt": "echo /dev/sda2", "id": "echo 1000", "mountpoint": "exit 0", "lsblk": f"""case "$*" in
+            fakes |= {"findmnt": "echo /dev/sda2", "id": "echo 1000", "mountpoint": "exit 0", "df": "echo Used; echo 1842M", "lsblk": f"""case "$*" in
                 *PKNAME*) echo sda ;; *"TRAN /dev"*) echo {tran} ;; *NAME,TYPE,TRAN*) echo "sda disk usb"; printf '%b\\n' "{disks}" ;;
                 *SIZE*) echo 128035676160 ;; *MOUNTPOINTS*) echo "{mounted}" ;; *FSTYPE*) echo "BitLocker  ebd0a0a2" ;; esac"""}
             for n, body in fakes.items():
@@ -168,6 +168,104 @@ class Install(unittest.TestCase):
         self.assertIsNone(load_ui().install_target("error"))
         self.assertEqual(load_ui().install_progress("42|複製"), (.42, "複製"))
         self.assertEqual(load_ui().install_progress("error|壞了"), (None, "壞了"))
+
+
+class Disk(unittest.TestCase):
+    """用假的分割區資料測試資料碟；真正的建立和連線由 install-test.sh 在虛擬機測。"""
+    def load(self):
+        loader = importlib.machinery.SourceFileLoader("surface_disk", str(OVERLAY / "usr/local/sbin/surface-disk"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("surface_disk", loader))
+        loader.exec_module(mod)
+        return mod
+
+    def setup(self, d, labels=("phosphor-esp", "phosphor-a", "phosphor-b"), gb=256, root="nvme0n1p2"):
+        """假的硬碟：512 MB 的開機分割區，後面是兩個 16 GB 的系統區，和你現在的 Surface 一樣。"""
+        m, d = self.load(), pathlib.Path(d)
+        sizes, at = [512] + [16384] * (len(labels) - 1), 2048
+        (d / "nvme0n1/queue").mkdir(parents=True)
+        (d / "nvme0n1/size").write_text(str(gb * 1000 ** 3 // 512))
+        (d / "nvme0n1/queue/logical_block_size").write_text("512")
+        for i, size in enumerate(sizes, 1):
+            (d / f"nvme0n1p{i}").mkdir()
+            (d / f"nvme0n1p{i}/start").write_text(str(at))
+            (d / f"nvme0n1p{i}/size").write_text(str(size * 2048))
+            at += size * 2048
+        m.BLOCK, m.INSTALLED, m.BEFORE = str(d), str(d), str(d / "state/before")
+        self.calls, self.fail = [], ""
+        rows = "nvme0n1 \n" + "".join(f"nvme0n1p{i} {n}\n" for i, n in enumerate(labels, 1))
+
+        def sh(*a, stdin=None, check=True):
+            self.calls.append((a, stdin))
+            if a[0] == self.fail and check:
+                raise m.Problem("壞了")
+            if a[0] == "findmnt":
+                return f"/dev/{root}\n"
+            if a[0] == "lsblk":
+                return "nvme0n1\n" if "PKNAME" in a else rows
+            return '/dev/nvme0n1p4 : start= 1, size= 2, name="phosphor-data"\n' if a[:2] == ("sfdisk", "-d") else ""
+        m.sh = sh
+        return m, at
+
+    def test_create(self):
+        with tempfile.TemporaryDirectory() as d:
+            m, end = self.setup(d)
+            m.create()
+            text = next(s for a, s in self.calls if "--append" in a)
+            self.assertEqual(text, f'start={end}, type={m.LINUX}, name="phosphor-data"\n')
+            made = [a for a, _ in self.calls if a[0] == "mkfs.ext4"]
+            self.assertEqual([a[-1] for a in made], ["/dev/nvme0n1p4"])
+            self.assertTrue(os.path.exists(m.BEFORE))
+            self.assertAlmostEqual(m.layout()[3] / 1e9, 256 - 34.9, delta=.3)
+
+    def test_create_refuses(self):
+        three = ("phosphor-esp", "phosphor-a", "phosphor-b")
+        for case in ({"labels": three + ("phosphor-data",)}, {"gb": 36}, {"labels": ("EFI", "Windows", "x")}, {"root": "sda2"}):
+            with self.subTest(case), tempfile.TemporaryDirectory() as d:
+                m, _ = self.setup(d, **case)
+                self.assertRaises(m.Problem, m.create)
+                self.assertFalse([a for a, _ in self.calls if a[0] in ("sfdisk", "partx", "wipefs", "mkfs.ext4")])
+        with tempfile.TemporaryDirectory() as d:   # 格式化失敗要還原，才能再試
+            m, _ = self.setup(d)
+            self.fail = "mkfs.ext4"
+            self.assertRaises(m.Problem, m.create)
+            self.assertEqual(self.calls[-1][0][-3:], ("--delete", "/dev/nvme0n1", "4"))
+
+    def test_password(self):
+        m = self.load()
+        with tempfile.TemporaryDirectory() as d:
+            m.password_file = lambda: os.path.join(d, "surface-display/disk-password")
+            m.new_password()
+            first = m.read(m.password_file())
+            self.assertRegex(first, m.PASSWORD)
+            m.new_password()
+            self.assertEqual(m.read(m.password_file()), first)
+
+    def test_firewall(self):
+        m, got = self.load(), []
+        m.sh = lambda *a, stdin=None: got.append(stdin)
+        m.firewall(set())
+        m.firewall({"10.0.0.2"})
+        self.assertNotIn("add", got[0])
+        self.assertIn("{ 10.0.0.2 }", got[1])
+        rules = (OVERLAY / "etc/nftables.conf").read_text(encoding="utf-8")
+        self.assertEqual([x.strip() for x in rules.splitlines() if "445" in x], ["ip saddr @disk_clients tcp dport 445 accept"])
+        self.assertIn("server signing = mandatory", m.CONFIG)
+        self.assertNotIn("guest ok", m.CONFIG)
+
+    def test_state(self):
+        ui = load_ui()
+        g = 1 << 30
+        self.assertEqual(ui.disk_state(json.dumps({"state": "on", "free": 200 * g, "total": 205 * g})),
+                         ("on", "剩 200 GB", "剩 200 GB，共 205 GB"))
+        self.assertEqual(ui.disk_state('{"state": "error", "text": "壞了"}'), ("error", "有問題", "壞了"))
+        self.assertEqual(ui.disk_state("")[0], "")
+
+    def test_layout_is_8gb(self):
+        """系統固定占 8 GB，其餘都給資料碟。"""
+        text = (OVERLAY / "usr/local/sbin/surface-install").read_text(encoding="utf-8")
+        root = int(re.search(r"^ROOT_MB=(\d+)", text, re.M)[1])
+        self.assertEqual(512 + 2 * root, 8192)
+        self.assertIn('name="phosphor-data"\nEOF', text)
 
 
 class Update(unittest.TestCase):

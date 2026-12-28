@@ -35,6 +35,8 @@ iproute2
 iputils-ping
 iw
 nftables
+# 把內建硬碟的空白空間分享給主電腦
+ksmbd-tools
 systemd-timesyncd
 # 畫面（聲音只從主電腦出，所以不裝音效套件）
 sway

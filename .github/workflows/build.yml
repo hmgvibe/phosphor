@@ -23,7 +23,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y mmdebstrap debian-archive-keyring curl gpg fdisk e2fsprogs dosfstools mtools uuid-runtime git zstd xz-utils qemu-system-x86 ovmf netpbm ffmpeg
+          sudo apt-get install -y mmdebstrap debian-archive-keyring curl gpg fdisk e2fsprogs dosfstools mtools uuid-runtime git zstd xz-utils qemu-system-x86 ovmf netpbm ffmpeg smbclient
       - name: Build image
         id: build
         run: sudo MIRROR=http://deb.debian.org/debian VERSION=$((GITHUB_RUN_NUMBER + 100)) bash ./build.sh

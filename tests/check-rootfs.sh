@@ -23,12 +23,15 @@ for m in intel-ipu6 intel-ipu6-isys ov5693 ov8865 dw9719; do
 done
 # 絕對路徑的連結從映像外面看會是斷的，所以只看連結本身
 [ "$(readlink "$R/etc/systemd/system/plymouth-quit-wait.service")" = /dev/null ] || { echo "  plymouth-quit-wait 沒有停用，登入會卡住" >&2; fail=1; }
-for u in surface-restore-settings surface-grow-root; do
+for u in surface-restore-settings surface-grow-root surface-disk; do
   [ -L "$R/etc/systemd/system/multi-user.target.wants/$u.service" ] || { echo "  沒有啟用 $u" >&2; fail=1; }
 done
 [ ! -e "$R/lib/firmware/intel/ipu/ipu4p_fw.bin" ] || { echo "  Intel 的鏡頭韌體不能放進公開的映像" >&2; fail=1; }
 need etc/surface-camera-firmware
 need usr/bin/cabextract
+need usr/local/sbin/surface-disk
+need usr/sbin/ksmbd.mountd
+ls "$R"/lib/modules/*surface*/kernel/fs/smb/server/ksmbd.ko* >/dev/null 2>&1 || { echo "  缺 ksmbd 核心模組" >&2; fail=1; }
 need etc/phosphor-version
 # 驅動只能提供未壓縮的 RAW（BG10），不能有壓縮的（pBAA、pGAA、pgAA、pRAA），原因見 build.sh
 isys=$(ls "$R"/lib/modules/*surface*/updates/surface-camera/intel-ipu6-isys.ko)
