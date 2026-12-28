@@ -18,6 +18,7 @@ CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.con
 HOST_FILE = os.path.join(CONF, "host")
 QUALITY_FILE = os.path.join(CONF, "quality")
 AUTO_FILE = os.path.join(CONF, "auto")  # 內容是 off 時不自動連線
+MOTION_FILE = os.path.join(CONF, "motion")  # 內容是 off 時不播放介面動畫
 CAMERA_FILE = os.path.join(CONF, "camera")  # 傳到主電腦要用的鏡頭和色彩，例如 CAMF 0
 BRIGHTNESS_FILE = os.path.join(CONF, "brightness")  # surface-brightness 存的「亮度 最大值」
 SHARE_FILE = os.path.join(CONF, "camera-share")  # 內容是 on 時可以傳到主電腦
@@ -663,6 +664,34 @@ window.float { background: transparent; }
 .popup { background: #1d242c; border-radius: 40px; padding: 56px; }
 button.choice { min-height: 148px; border-radius: 28px; font-size: 46px; }
 button.choice:not(.danger) { background: #303a45; }
+/* 動畫：只有 gtk-enable-animations 開著才會播。鍵盤的按鍵不加，打字才不會慢 */
+@keyframes appear { from { opacity: 0; } to { opacity: 1; } }
+@keyframes vanish { from { opacity: 1; } to { opacity: 0; } }
+@keyframes next { from { opacity: 0; transform: translateX(96px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes back { from { opacity: 0; transform: translateX(-96px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes panel { from { transform: translateX(200px); } to { transform: translateX(0); } }
+@keyframes rise { from { opacity: 0; transform: translateY(40px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes drop { from { opacity: 0; transform: translateY(-24px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes pop { from { opacity: 0; transform: scale(0.94); } to { opacity: 1; transform: scale(1); } }
+.enter-next { animation: next 220ms cubic-bezier(0.2, 0, 0, 1); }
+.enter-back { animation: back 220ms cubic-bezier(0.2, 0, 0, 1); }
+.enter-wake { animation: appear 360ms ease-out; }
+.enter-wake .side { animation: panel 420ms cubic-bezier(0.2, 0, 0, 1); }
+.enter-wake .clock, .enter-wake .date { animation: rise 420ms cubic-bezier(0.2, 0, 0, 1); }
+.shade { animation: appear 160ms ease-out; }
+.popup { animation: pop 200ms cubic-bezier(0.2, 0, 0, 1); }
+.shade.leaving, .popup.leaving { opacity: 0; animation: vanish 140ms ease-in; }
+.toast { animation: drop 220ms ease-out; }
+.toast.low { animation: rise 220ms ease-out; }
+.notice { animation: appear 300ms ease-out; }
+button { transition: background-color 120ms ease-out, transform 120ms ease-out; }
+button:active { transform: scale(0.97); }
+button.option:active, button.auto:active { transform: scale(0.99); }
+button.option { animation: rise 240ms ease-out; }
+.seg button { transition: background-color 180ms ease-out, color 180ms ease-out; }
+.track { transition: background-color 180ms ease-out; }
+.knob { transition: margin-left 180ms ease-out, background-color 180ms ease-out; }
+.dot { transition: color 400ms ease-out; }
 """
 
 
@@ -822,6 +851,7 @@ def main():
             self.alert = BatteryAlert()
             self.empty = 0      # 連續幾次讀到電量耗盡
             self.asked = 0      # 這個時間以前再按一次更新，就不再提醒檔案使用中
+            self.trail = []     # 從主畫面走到目前頁面的路，用來決定換頁動畫的方向
             self.floats = {}    # 浮在所有畫面上的提示：battery、brightness
 
         def do_activate(self):
@@ -831,6 +861,7 @@ def main():
                 Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             self.win = Gtk.ApplicationWindow(application=self, title="Phosphor")
             self.win.fullscreen()
+            self.set_motion(read_line(MOTION_FILE) != "off")
             self.home()
             self.win.present()
             if read_line(SHARE_FILE) == "on":
@@ -850,6 +881,22 @@ def main():
                 GLib.idle_add(lambda: (done(result), False)[1])
             threading.Thread(target=go, daemon=True).start()
 
+        def set_motion(self, on):
+            """GTK 的總開關：關掉時，上面 CSS 的動畫和漸變都不會播。"""
+            self.motion = on
+            Gtk.Settings.get_default().set_property("gtk-enable-animations", on)
+
+        def enter(self, name, w):
+            """依照走過的路決定換頁動畫：往前、返回，或剛亮屏。同一頁重新整理時不播。"""
+            if not self.trail:
+                w.add_css_class("enter-wake")
+            elif name not in self.trail:
+                w.add_css_class("enter-next")
+            elif name != self.trail[-1]:
+                w.add_css_class("enter-back")
+            self.trail = self.trail[:self.trail.index(name)] if name in self.trail else self.trail
+            self.trail = self.trail + [name]
+
         def page(self, title, *content, back=None, actions=()):
             """子頁面：上面是返回、標題和右側的 actions。"""
             self.live = None
@@ -863,6 +910,7 @@ def main():
             p.append(head)
             for c in content:
                 p.append(c)
+            self.enter(title, p)
             self.win.set_child(p)
 
         # 浮在所有畫面（包括全螢幕串流）上的提示，不搶鍵盤，旁邊照常可以觸控
@@ -871,6 +919,8 @@ def main():
             self.float_off(name)
             if not Layer or not Layer.is_supported():
                 return
+            if bottom:
+                content.add_css_class("low")
             w = Gtk.Window(application=self, child=content)
             w.add_css_class("float")
             Layer.init_for_window(w)
@@ -999,6 +1049,7 @@ def main():
                     self.background(lambda: run(["surface-session", "stop"]), lambda _: None)
                 self.live = None
                 self.stop_camera()
+                self.trail = []
                 self.win.set_child(box())  # 全黑而且沒有按鈕，喚醒時不會誤觸
                 self.background(lambda: run(["surface-brightness", "off"]), lambda _: None)
             elif action:
@@ -1074,6 +1125,7 @@ def main():
             live = {"clock": label("", "clock", xalign=0), "date": label("", "date", xalign=0),
                     "message": label("", "state", wrap=True, xalign=0, max_width_chars=20, visible=False)}
             left = box(gap=0, hexpand=True, margin_top=88, margin_bottom=96, margin_start=112 - EDGE, margin_end=88)
+            left.set_size_request(2736 - 1000 - (112 - EDGE) - 88, -1)   # 占滿連線區以外的寬度，連線區的內容變長時才不會推動版面
 
             top = box(False, gap=0, margin_start=EDGE)
             top.set_size_request(-1, 112)   # 和右邊的圓形按鈕一樣高
@@ -1108,6 +1160,7 @@ def main():
 
             self.live = live
             self.popup = False
+            self.enter("", page)
             self.win.set_child(Gtk.Overlay(child=page))  # 彈窗會疊在上面
             self.win.set_focus(primary)
             self.show_wifi()
@@ -1144,12 +1197,19 @@ def main():
             for i, b in enumerate(items):
                 b.add_css_class("tall")
                 grid.attach(b, i % 3, i // 3, 1, 1)
-            auto = box(False)
-            auto.add_css_class("bar")
-            auto.append(label("主電腦一開機就自動亮屏並連線", "state", xalign=0, hexpand=True))
-            auto.append(switch("自動連線", read_line(AUTO_FILE) != "off",
-                               lambda on: write_line(AUTO_FILE, "on" if on else "off")))
-            self.page("菜單", grid, auto, back=self.home)
+            bars = []
+            for text, name, path, changed in (
+                    ("主電腦一開機就自動亮屏並連線", "自動連線", AUTO_FILE, lambda on: None),
+                    ("換頁、彈窗和按鈕的動畫", "動畫", MOTION_FILE, self.set_motion)):
+                def flip(on, path=path, changed=changed):
+                    write_line(path, "on" if on else "off")
+                    changed(on)
+                bar = box(False)
+                bar.add_css_class("bar")
+                bar.append(label(text, "state", xalign=0, hexpand=True))
+                bar.append(switch(name, read_line(path) != "off", flip))
+                bars.append(bar)
+            self.page("菜單", grid, *bars, back=self.home)
             items[0].grab_focus()
 
         def show_notice(self):
@@ -1839,9 +1899,21 @@ def main():
             card.set_size_request(880, -1)
 
             def close():
+                if card.has_css_class("leaving"):   # 淡出時又按了一次
+                    return
                 self.popup = False
-                home.remove_overlay(card)
-                home.remove_overlay(shade)
+
+                def gone():
+                    home.remove_overlay(card)
+                    home.remove_overlay(shade)
+                    return False
+                for w in (card, shade):
+                    w.add_css_class("leaving")
+                    w.set_can_target(False)         # 淡出時就能按到後面的主畫面
+                if self.motion:
+                    GLib.timeout_add(140, gone)
+                else:
+                    gone()
 
             def leave(verb, text):
                 busy = disk_busy(read_line(DISK_STATUS))[1]

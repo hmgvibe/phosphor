@@ -152,6 +152,7 @@ check 'splash_ended=ok'
 check 'splash_played=ok'
 [ $splash = 0 ] || { echo "沒有通過：開機動畫" >&2; bad=1; }
 check 'surface-ui=up'
+check 'ui_css=ok'
 check 'swayidle=up'
 check 'idle=1'
 check 'restore_wifi=ok'

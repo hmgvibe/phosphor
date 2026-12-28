@@ -447,6 +447,17 @@ class Files(unittest.TestCase):
 
 
 class Ui(unittest.TestCase):
+    def test_motion(self):
+        """動畫都要短，用到的名稱都有定義；鍵盤的按鍵不能有動畫，打字才不會慢。"""
+        css = load_ui().CSS
+        defined = set(re.findall(r"@keyframes (\w+)", css))
+        rules = re.findall(r"^([^@\n{]+)\{[^}]*?animation: (\w+) (\d+)ms", css, re.M)
+        self.assertEqual({name for _, name, _ in rules}, defined)
+        self.assertLessEqual(max(int(ms) for _, _, ms in rules), 450)
+        self.assertNotIn("infinite", css)    # 播完就停，閒置時不耗電
+        for rule in re.findall(r"^\.key[^{]*\{[^}]*\}", css, re.M):
+            self.assertNotRegex(rule, "animation|transition")
+
     def setUp(self):
         self.ui = load_ui()
 

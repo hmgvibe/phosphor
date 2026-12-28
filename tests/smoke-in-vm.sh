@@ -80,6 +80,7 @@ EOF
 journalctl -b -u camshare --no-pager | tail -4
 echo "--- 記憶體不足"; dmesg | grep -iE "out of memory|oom-kill" | tail -n 5
 echo "--- failed"; systemctl --failed --no-legend --plain
+if grep -q "Theme pars" /home/display/.local/state/sway.log; then echo ui_css=bad; grep "Theme pars" /home/display/.local/state/sway.log | head -5; else echo ui_css=ok; fi
 echo "--- sway.log"; tail -n 25 /home/display/.local/state/sway.log
 echo "--- journal"; journalctl -b -p warning --no-pager | grep -v RTKit | tail -n 40
 echo SMOKE-END
