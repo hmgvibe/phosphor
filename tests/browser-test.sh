@@ -181,7 +181,7 @@ as surface-session terminal > /var/tmp/terminal.log 2>&1 &
 until_ok terminal_again 20 terminal; sleep 2
 as tmux capture-pane -p -t main | grep -q 'touch xy' && echo terminal_kept=ok || echo terminal_kept=fail
 as tmux send-keys -t main exit Enter; until_ok terminal_exit 20 no_terminal
-[ -e "$R/surface-terminal" ] && echo terminal_pid=fail || echo terminal_pid=ok
+until_ok terminal_pid 10 test ! -e "$R/surface-terminal"   # 視窗消失後，還要等鍵盤收掉才會刪除
 cat /var/tmp/terminal.log /home/display/.local/state/terminal.log | tail -8; journalctl -q --no-pager -u 'surface-usb-*' | tail -8
 echo "--- browser.log"; tail -n 15 /home/display/.local/state/browser.log; cat /var/tmp/open.log
 echo "--- sway.log"; tail -n 12 /home/display/.local/state/sway.log
