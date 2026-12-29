@@ -151,9 +151,11 @@ click(2467, 126, 2)
 reach("EJECTED", 60)
 time.sleep(3)
 shot("ejected")
-hmp("system_powerdown", 2)
-click(2445, 141, 2)
-click(2215, 650, 1)       # 終端機
+hmp("system_powerdown", 3)
+click(2445, 141, 3)
+shot("menu2")
+click(2215, 650, 3)       # 終端機
+shot("opening")
 reach("TERMINAL", 60)
 for ch in "touch":
     tap(ch)

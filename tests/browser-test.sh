@@ -149,6 +149,7 @@ print([(n["rect"]["width"], n["rect"]["height"]) for n in walk(json.load(sys.std
 echo TYPED
 until_ok terminal_back 30 no_terminal
 until_ok terminal_keyboard_ended 10 sh -c '! pgrep -u display -f surface-keyboard'
+echo "--- terminal.log"; tail -n 15 /home/display/.local/state/terminal.log; ls -la /home/display/Downloads; as tmux ls; pgrep -u display -af 'foot|tmux|surface-'
 as surface-session terminal > /var/tmp/terminal.log 2>&1 &
 until_ok terminal_again 20 terminal; sleep 2
 as tmux capture-pane -p -t main | grep -q 'touch xy' && echo terminal_kept=ok || echo terminal_kept=fail

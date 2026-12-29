@@ -15,12 +15,16 @@ case "${1:-}" in
     echo $term > "$PIDFILE"
     surface-keyboard terminal >> "$LOG" 2>&1 &
     keys=$!
-    wait $term
+    rc=0
+    wait $term || rc=$?
     kill $keys 2>/dev/null
     wait $keys 2>/dev/null
+    if [ ! -e "$PIDFILE" ]; then rc=0; fi   # 按電源鍵收起來的，不算錯誤
     rm -f "$PIDFILE"
-    swaymsg -q 'workspace number 1; [app_id="tw.surface.display"] focus' || true ;;
+    swaymsg -q 'workspace number 1; [app_id="tw.surface.display"] focus' || true
+    if [ $rc != 0 ]; then echo "終端機無法打開（$rc）。$(tail -n 2 "$LOG" | cut -c1-90)"; fi
+    exit $rc ;;
   close)
-    pid=$(cat "$PIDFILE" 2>/dev/null) && kill "$pid" 2>/dev/null || true ;;
+    if pid=$(cat "$PIDFILE" 2>/dev/null); then rm -f "$PIDFILE"; kill "$pid" 2>/dev/null || true; fi ;;
   *) sed -n '2p' "$0"; exit 2 ;;
 esac

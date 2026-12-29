@@ -1,6 +1,11 @@
 name: build
 on:
   workflow_dispatch:
+    inputs:
+      quick:
+        description: 只建置和跑瀏覽器測試，不發布
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths-ignore: ["**.md"]
@@ -28,9 +33,10 @@ jobs:
         id: build
         run: sudo MIRROR=http://deb.debian.org/debian VERSION=$((GITHUB_RUN_NUMBER + 100)) bash ./build.sh
       - name: Boot test
+        if: ${{ !inputs.quick }}
         run: sudo bash tests/boot-test.sh out/surface-display.img boot-test
       - name: Install test
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}   # 開機測試沒過也跑，一次看完；有任何失敗都不會發布
+        if: ${{ !cancelled() && !inputs.quick && steps.build.outcome == 'success' }}   # 開機測試沒過也跑，一次看完；有任何失敗都不會發布
         run: sudo bash tests/install-test.sh out/surface-display.img boot-test out/phosphor-$((GITHUB_RUN_NUMBER + 100)).tar.zst
       - name: Browser test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -44,6 +50,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: Compress
+        if: ${{ !inputs.quick }}
         run: |
           sudo chown -R "$USER:" out
           cd out
@@ -51,6 +58,7 @@ jobs:
           sha256sum surface-display.img.xz > surface-display.img.xz.sha256
           ls -l
       - name: Publish
+        if: ${{ !inputs.quick }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
