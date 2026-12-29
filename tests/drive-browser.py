@@ -151,10 +151,15 @@ click(2467, 126, 2)
 reach("EJECTED", 60)
 time.sleep(3)
 shot("ejected")
-hmp("system_powerdown", 3)
-click(2445, 141, 3)
+click(1368, 301, 1)       # 退出隨身碟後，畫面還要點得動：打開「下載」
+shot("downloads")
+hmp("system_powerdown", 2)
+shot("back-home")
+click(2445, 141, .7)
 shot("menu2")
-click(2215, 650, 3)       # 終端機
+click(2445, 141, .7)      # 選單頁的這個位置沒有按鈕，多點一下沒有影響
+shot("menu3")
+click(2215, 650, 1)       # 終端機
 shot("opening")
 reach("TERMINAL", 60)
 for ch in "touch":
