@@ -149,6 +149,7 @@ def preferences(folder):
         "browser.uidensity": 2,                   # 工具列用觸控的大小
         "dom.w3c_touch_events.enabled": 1,
         "browser.startup.page": 3,                # 恢復上次的分頁
+        "browser.link.open_newwindow.restriction": 0,   # 網頁要另開視窗時改開分頁
         "browser.tabs.warnOnClose": False,
         "browser.warnOnQuit": False,
         "browser.download.folderList": 2,

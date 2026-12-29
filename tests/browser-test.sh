@@ -59,10 +59,17 @@ sleep 12; echo START-PAGE
 until_ok back_key 30 no_window
 until_ok keyboard_ended 10 sh -c '! pgrep -u display -f surface-keyboard'
 tree | grep -o '"focused": true' | head -1
-# 第二次：測試網頁
+# 第二次：測試網頁。第一次會顯示使用條款，要由使用者自己看過再按；測試不替任何人同意，只用 Mozilla 給自動測試的設定略過
+printf 'user_pref("termsofuse.bypassNotification", true);\nuser_pref("browser.preonboarding.enabled", false);\n' >> /home/display/.config/phosphor-browser/prefs.js
 as surface-browser open http://10.0.2.2:18090/t.html > /var/tmp/open.log 2>&1 &
 until_ok page 60 title 'T['
 until_ok video 30 title 'VIDEO'
+echo "width=$(tree | python3 -c '
+import json, sys
+def walk(n):
+    yield n
+    for k in n.get("nodes", []) + n.get("floating_nodes", []): yield from walk(k)
+print([(n["rect"]["width"], n["rect"]["height"]) for n in walk(json.load(sys.stdin)) if "firefox" in str(n.get("app_id")).lower()])')"
 echo TEST-PAGE
 until_ok chinese 40 title '你好'
 echo CHINESE
@@ -132,5 +139,6 @@ for t in install window keyboard_running back_key keyboard_ended page video chin
   check "$t=ok"
 done
 check '\[通過\] 找到喇叭'
+check 'width=\[\(2736, 1824\)\]'   # 填滿螢幕，沒有多出標題列
 check 'BROWSER-END'
 exit $bad
