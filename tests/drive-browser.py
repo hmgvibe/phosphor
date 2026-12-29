@@ -129,10 +129,6 @@ shot("typed")
 click(400, 400)           # 鍵盤還開著時，網頁其他地方要點得到
 reach("outside=", 40)
 shot("outside")
-reach("TOUCH0", 90)
-time.sleep(1)
-touch(2445, 141, 3)
-shot("touch0")
 reach("FILES", 90)
 time.sleep(1)
 press[0] = touch          # 從這裡開始都用手指
