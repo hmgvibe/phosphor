@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -617,6 +618,26 @@ class Keyboard(unittest.TestCase):
         t.language()
         self.assertEqual(go("n", "space"), ["n", " "])
 
+    def test_terminal(self):
+        """終端機的 Ctrl 只對下一個鍵有效，而且每個按鍵都送得出去。"""
+        m, got = self.m, []
+
+        class Out:
+            def commit(self, text):
+                pass
+
+            def type(self, name):
+                got.append(name)
+
+            def press(self, code, held=0):
+                got.append((code, held))
+        t = m.Typist(Out(), None)
+        for name in ("control", "c", "c", "control", "control", "d", "control", "left"):
+            t.press(name)
+        self.assertEqual(got, [(m.CODES["c"][0], m.CONTROL), "c", "d", (m.NAMED["left"], m.CONTROL)])
+        for _, name in m.TERMINAL_KEYS:
+            self.assertTrue(name in m.CODES or name in m.NAMED or name == "control", name)
+
     def test_wayland(self):
         """和假的 Sway 對話：進出輸入欄位的通知，以及送出的文字和按鍵。"""
         a, b = socket.socketpair()
@@ -677,6 +698,128 @@ class Keyboard(unittest.TestCase):
         self.assertEqual(seen[-1], (False, True))
         with self.assertRaises(OSError):
             tell(event(method, 6))
+
+
+class Manager(unittest.TestCase):
+    """「檔案」頁的動作和隨身碟。"""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+        self.f = load_ui().files
+        self.a, self.b = self.dir / "甲", self.dir / "乙"
+        (self.a / "照片/內層").mkdir(parents=True)
+        self.b.mkdir()
+        (self.a / "照片/內層/1.jpg").write_bytes(b"x" * 3000)
+        (self.a / "說明.txt").write_text("a")
+
+    def tree(self, folder):
+        return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*"))
+
+    def test_copy_and_move(self):
+        f = self.f
+        job = f.Transfer([str(self.a / "照片"), str(self.a / "說明.txt")], str(self.b), False)
+        job.run()
+        self.assertEqual((job.done, job.size), (3001, 3001))
+        self.assertEqual(self.tree(self.a), self.tree(self.b))
+        f.Transfer([str(self.a / "說明.txt")], str(self.b), False).run()      # 同名不會蓋掉
+        self.assertIn("說明 (2).txt", self.tree(self.b))
+        f.Transfer([str(self.b / "說明 (2).txt")], str(self.b), True).run()    # 移到原地等於沒動
+        self.assertIn("說明 (2).txt", self.tree(self.b))
+        f.Transfer([str(self.a / "照片")], str(self.b), True).run()
+        self.assertEqual(self.tree(self.a), ["說明.txt"])
+        self.assertIn("照片 (2)/內層/1.jpg", self.tree(self.b))
+        with self.assertRaises(f.Problem):
+            f.Transfer([str(self.b / "照片")], str(self.b / "照片/內層"), True).run()
+        self.assertIn("照片/內層/1.jpg", self.tree(self.b))
+
+    def test_interrupted(self):
+        """複製中失敗或取消：原本的還在，目的地不留半個檔案。跨裝置移動也一樣。"""
+        f = self.f
+        before = self.tree(self.a)
+        for move, broken in ((False, OSError(28, "full")), (True, OSError(5, "io")), (True, None)):
+            job = f.Transfer([str(self.a / "照片")], str(self.b), move)
+            real_file, real_stat = job.file, os.stat
+
+            def file(old, new):
+                pathlib.Path(new).write_text("半個")
+                if broken:
+                    raise broken
+                job.cancel()
+                job.check()
+            job.file = file
+
+            class Other:          # 讓目的地看起來在另一個裝置
+                def __init__(self, s):
+                    self.st_dev = s.st_dev + 1
+            f.os = types.SimpleNamespace(**{**vars(os), "stat": lambda p, **k: Other(real_stat(p, **k))})
+            try:
+                with self.assertRaises(f.Problem):
+                    job.run()
+            finally:
+                f.os = os
+            self.assertEqual((self.tree(self.a), self.tree(self.b)), (before, []))
+        with self.assertRaises(f.Problem):       # 空間不足時不開始
+            job = f.Transfer([str(self.a / "照片")], str(self.b), False)
+            f.shutil = types.SimpleNamespace(**{**vars(shutil), "disk_usage": lambda p: types.SimpleNamespace(free=1000)})
+            try:
+                job.run()
+            finally:
+                f.shutil = shutil
+        self.assertEqual(self.tree(self.b), [])
+
+    def test_names(self):
+        f = self.f
+        for name in ("a/b", "", ".x", " a", "a ", "a.", "a:b", "字" * 70, "a\n"):
+            self.assertFalse(f.valid_name(name), name)
+        self.assertTrue(f.valid_name("會議紀錄 (2).pdf"))
+        with self.assertRaises(f.Problem):
+            f.rename(str(self.a / "說明.txt"), "照片")
+        f.rename(str(self.a / "說明.txt"), "新.txt")
+        f.new_folder(str(self.a), "工作")
+        with self.assertRaises(f.Problem):
+            f.new_folder(str(self.a), "工作")
+        (self.a / ".隱藏").write_text("")
+        (self.a / "10.txt").write_text("")
+        (self.a / "9.txt").write_text("")
+        names = [x[0] for x in f.listing(str(self.a))]
+        self.assertEqual(set(names[:2]), {"工作", "照片"})
+        self.assertEqual(names[2:], ["9.txt", "10.txt", "新.txt"])
+        f.delete([str(self.a / "照片"), str(self.a / "新.txt")])
+        self.assertEqual(self.tree(self.a), [".隱藏", "10.txt", "9.txt", "工作"])
+        self.assertEqual([f.size_text(n) for n in (5, 1536, 5 << 20, 700 << 20, 3 << 40)], ["5 B", "1.5 KB", "5.0 MB", "700 MB", "3072 GB"])
+
+    def test_places(self):
+        f, d = self.f, self.dir
+        (d / "srv/files").mkdir(parents=True)
+        (d / "usb/KEY").mkdir(parents=True)
+        (d / "usb/舊的").mkdir()
+        up = {str(d / "usb/KEY")}
+        get = lambda: [n for n, _ in f.places(str(d), str(d / "srv/files"), str(d / "usb"), up.__contains__)]
+        self.assertEqual(get(), ["下載", "隨身碟 KEY"])
+        up.add(str(d / "srv"))
+        self.assertEqual(get(), ["資料碟", "隨身碟 KEY"])
+        (d / "Downloads/x").write_text("")
+        self.assertEqual(get(), ["資料碟", "這台 Surface 的下載", "隨身碟 KEY"])
+
+    def test_usb(self):
+        """只掛載插上的隨身碟：不碰內建硬碟、開機用的隨身碟、EFI 分割區和已經掛載的。"""
+        loader = importlib.machinery.SourceFileLoader("surface_usb", str(OVERLAY / "usr/local/sbin/surface-usb"))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader("surface_usb", loader))
+        with unittest.mock.patch.dict(sys.modules, {"pwd": types.ModuleType("pwd")}):
+            loader.exec_module(m)
+
+        def part(name, kind="vfat", label=None, where=None, **more):
+            return {"name": name, "path": "/dev/" + name, "fstype": kind, "label": label, "parttype": "0xc", "mountpoints": [where], **more}
+        disks = [part("nvme0n1", None, tran="nvme", children=[part("nvme0n1p1", "ntfs", "Windows")]),
+                 part("sda", None, tran="usb", children=[part("sda1", "vfat"), part("sda2", "ext4", where="/")]),
+                 part("sdb", None, tran="usb", children=[part("sdb1", "vfat", "EFI", parttype=m.ESP.upper()), part("sdb2", "exfat", "照片 1"),
+                                                          part("sdb3", "ext4", "linux")]),
+                 part("sdc", "ntfs", "../壞", tran="usb"), part("sdd", None, tran="usb", children=[part("sdd1", "vfat", "照片 1")]),
+                 part("sde", None, tran="usb", children=[part("sde1", "vfat", "用過", m.MEDIA + "/用過"), part("sde2", "vfat")])]
+        self.assertEqual(m.candidates(json.dumps({"blockdevices": disks})),
+                         [("/dev/sdb2", "exfat", "照片 1"), ("/dev/sdc", "ntfs", "_壞"), ("/dev/sdd1", "vfat", "照片 1_"),
+                          ("/dev/sde2", "vfat", "sde2")])
 
 
 class Files(unittest.TestCase):

@@ -53,6 +53,13 @@ mkdir "$T/run"; echo "$RUNPID" > "$T/run/surface-browser"
 kill "$RUNPID"; wait "$RUNPID" 2>/dev/null || true
 : > "$T/log"; XDG_RUNTIME_DIR=$T/run back; expect "瀏覽器已經不在時回到主畫面" "front"
 
+# 終端機也一樣
+printf '#!/bin/sh\necho "terminal $1" >> "$T/log"\n' > "$T/surface-terminal"; chmod +x "$T/surface-terminal"
+sleep 60 & RUNPID=$!
+echo "$RUNPID" > "$T/run/surface-terminal"
+: > "$T/log"; XDG_RUNTIME_DIR=$T/run back; expect "終端機開著時關閉終端機" "terminal close"
+kill "$RUNPID"; wait "$RUNPID" 2>/dev/null || true
+
 [ -e "$T/surface-manual" ] || { echo "失敗：按電源鍵離開要留下記號"; exit 1; }
 rm "$T/surface-manual"; : > "$T/log"; bash "$S" stream wifi & expect "再開始串流" "start-cli 1824x1216"
 bash "$S" stop; SKIP=^front$; expect "程式收掉串流時不會打開 Moonlight" "start-cli 1824x1216,term"

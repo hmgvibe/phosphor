@@ -1,0 +1,6 @@
+[Unit]
+Description=安全退出隨身碟（使用者按下按鈕）
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/surface-usb eject

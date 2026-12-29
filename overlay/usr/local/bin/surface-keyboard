@@ -1,7 +1,8 @@
 #!/usr/bin/python3
 """懸浮觸控鍵盤：瀏覽器開著時執行，碰到輸入欄位就出現，可以拖到任何位置。
 英文、數字和快捷鍵當成一般鍵盤送出；中文用拼音（librime），選字後直接送進輸入欄位。
-由 surface-browser 啟動和結束。沒有裝 librime 時仍然可以輸入英文。"""
+由 surface-browser、surface-terminal 或主畫面啟動和結束。沒有裝 librime 時仍然可以輸入英文。
+surface-keyboard terminal：給終端機用，多了 Esc、Tab、Ctrl 和方向鍵；放在下方時會讓終端機縮短，不擋住游標。"""
 import ctypes
 import importlib.machinery
 import importlib.util
@@ -43,6 +44,8 @@ NAMED = {"delete": 14, "ok": 28, "left": 105, "right": 106, "up": 103, "down": 1
 SHIFT, CONTROL = 1, 4
 KEYMAP = ('xkb_keymap { xkb_keycodes { include "evdev+aliases(qwerty)" }; xkb_types { include "complete" }; '
           'xkb_compat { include "complete" }; xkb_symbols { include "pc+us+inet(evdev)" }; };').encode() + b"\0"
+TERMINAL_KEYS = [("Esc", "escape"), ("Tab", "tab"), ("Ctrl", "control"), ("◀", "left"), ("▼", "down"), ("▲", "up"), ("▶", "right"),
+                 ("-", "-"), ("/", "/"), ("|", "|")]
 SHORTCUTS = [("全選", "a"), ("剪下", "x"), ("複製", "c"), ("貼上", "v"), ("復原", "z")]
 
 LETTERS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
@@ -76,7 +79,7 @@ def pack_string(text):
 
 class Wayland:
     """只實作需要的幾個訊息。on_focus(是否在輸入欄位, 是不是只適合英文的欄位)。"""
-    PLAIN = {1, 2, 3, 4, 5, 6, 8, 9}   # 欄位的用途：英數、數字、電話、網址、信箱、密碼
+    PLAIN = {1, 2, 3, 4, 5, 6, 8, 9, 13}   # 欄位的用途：英數、數字、電話、網址、信箱、密碼、終端機
 
     def __init__(self, sock, on_focus=lambda active, plain: None):
         self.sock, self.on_focus = sock, on_focus
@@ -326,12 +329,21 @@ class Typist:
         self.wanted = chinese and pinyin is not None   # 使用者選的語言
         self.plain = False   # 目前的欄位是網址、密碼等，先用英文
         self.shift = 0   # 0 小寫、1 只有下一個字大寫、2 鎖定
+        self.control = False   # 終端機的 Ctrl：只對下一個鍵有效
 
     @property
     def chinese(self):
         return self.wanted and not self.plain
 
     def press(self, name):
+        if name == "control":
+            self.control = not self.control
+            return
+        if self.control:
+            self.control = False
+            code, shift = CODES.get(" " if name == "space" else name) or (NAMED[name], False)
+            self.out.press(code, CONTROL | (SHIFT if shift else 0))
+            return
         if name == "space":
             char = " "
         elif len(name) == 1 and name.isalpha() and self.shift:
@@ -401,6 +413,7 @@ window {{ background: transparent; color: #e8ecf0; font-size: 40px; }}
 .pinyin {{ color: #9aa7b4; font-size: 32px; padding: 0 20px 0 12px; }}
 .chip {{ min-height: 88px; padding: 0 26px; border-radius: 44px; background: #232a32; font-size: 32px; color: #e8ecf0; }}
 .chip.down {{ background: #4a5a6b; }}
+.chip.held {{ background: #dfe5ec; color: #101418; }}
 .chip.word {{ background: transparent; font-size: 46px; padding: 0 24px; }}
 .chip.word.first {{ background: #1c2c47; }}
 .open {{ min-width: 132px; min-height: 132px; border-radius: 66px; background: #2f6fde; font-size: 52px; }}
@@ -414,6 +427,7 @@ def main():
     os.environ.setdefault("GSK_RENDERER", "cairo")
     os.environ.setdefault("GTK_A11Y", "none")
     os.environ["GTK_IM_MODULE"] = "gtk-im-context-simple"   # 鍵盤自己不需要輸入法
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)   # 啟動它的程式不在了就跟著結束，不然下一個鍵盤會連不上
     ctypes.CDLL("libgtk4-layer-shell.so.0")   # 一定要比 GTK 先載入
     import cairo
     import gi
@@ -473,6 +487,9 @@ def main():
 
     class Board:
         def __init__(self):
+            self.terminal = sys.argv[1:] == ["terminal"]
+            self.place_file = PLACE_FILE + ("-terminal" if self.terminal else "")
+            self.spacer = None
             self.letters = True
             self.folded = False      # 使用者按了「收起」：只留一個小按鈕，按了才再打開
             self.hiding = 0
@@ -507,7 +524,7 @@ def main():
             self.board.append(self.keys)
             self.open = touchable(label("鍵盤", "open"), self.unfold, on_release=True)
             self.open.set_visible(False)
-            self.place = read_place(ui.read_line(PLACE_FILE), *self.size)
+            self.place = read_place(ui.read_line(self.place_file), *self.size)
             self.fixed.put(self.board, *self.place)
             self.fixed.put(self.open, self.size[0] - 132 - 48, self.size[1] - 132 - 48)
             # 拖曳：手勢放在不會動的底層，座標才不會跟著鍵盤跑
@@ -517,6 +534,28 @@ def main():
             drag.connect("drag-end", self.drag_end)
             self.fixed.add_controller(drag)
             self.origin = None
+
+        def reserve(self):
+            """終端機：鍵盤在下方時，用一條看不見的視窗向 Sway 預留高度。"""
+            if not self.terminal:
+                return
+            room = self.size[1] - self.place[1] + 12
+            on = self.win.get_visible() and not self.folded and self.place[1] + HEIGHT > self.size[1] - 160
+            if on and not self.spacer:
+                self.spacer = w = Gtk.Window(child=Gtk.Box())
+                Layer.init_for_window(w)
+                Layer.set_namespace(w, "phosphor-keyboard-room")
+                Layer.set_layer(w, Layer.Layer.BOTTOM)
+                Layer.set_keyboard_mode(w, Layer.KeyboardMode.NONE)
+                for edge in (Layer.Edge.LEFT, Layer.Edge.RIGHT, Layer.Edge.BOTTOM):
+                    Layer.set_anchor(w, edge, True)
+                w.set_default_size(1, 1)
+            if on:
+                Layer.set_exclusive_zone(self.spacer, room)
+                self.spacer.present()
+            elif self.spacer:
+                self.spacer.destroy()
+                self.spacer = None
 
         def region(self):
             """只有看得到的部分接收觸控。"""
@@ -548,7 +587,8 @@ def main():
             if self.origin:
                 self.origin = None
                 self.region()
-                ui.write_line(PLACE_FILE, "%d %d" % self.place)
+                ui.write_line(self.place_file, "%d %d" % self.place)
+                self.reserve()
 
         def focus(self, active, plain=False):
             """進出輸入欄位。換欄位時會先離開再進入，所以等一下才收起。"""
@@ -571,11 +611,13 @@ def main():
             self.open.set_visible(self.folded)
             self.win.present()
             self.region()
+            self.reserve()
 
         def hide(self):
             self.hiding = 0
             self.typist.clear()
             self.win.set_visible(False)
+            self.reserve()
             return False
 
         def fold(self):
@@ -611,9 +653,19 @@ def main():
                     self.head.append(turn)
                 return
             self.head.append(label("⠿　按住這裡移動", "grip", hexpand=True, xalign=0))
-            for text, letter in SHORTCUTS:
-                self.head.append(self.chip(text, lambda letter=letter: self.typist.out.shortcut(letter)))
-            if p:
+            if self.terminal:
+                for text, name in TERMINAL_KEYS:
+                    w = touchable(label(text, "chip", valign=Gtk.Align.CENTER), lambda name=name: self.do(self.typist.press, name),
+                                  repeat=name in ("left", "right", "up", "down"))
+                    if name == "control":
+                        self.control = w
+                        (w.add_css_class if self.typist.control else w.remove_css_class)("held")
+                    self.head.append(w)
+                self.head.append(self.chip("貼上", lambda: self.typist.out.press(CODES["v"][0], CONTROL | SHIFT)))
+            else:
+                for text, letter in SHORTCUTS:
+                    self.head.append(self.chip(text, lambda letter=letter: self.typist.out.shortcut(letter)))
+            if p and not self.terminal:
                 simple = ui.read_line(SIMPLIFIED_FILE) == "on"
                 self.head.append(self.chip("簡" if simple else "繁", self.simplify))
             self.head.append(self.chip("收起", self.fold))
@@ -626,6 +678,8 @@ def main():
                 self.draw_head()
             if shift != self.typist.shift:
                 self.draw_shift()
+            if self.control:
+                (self.control.add_css_class if self.typist.control else self.control.remove_css_class)("held")
 
         def simplify(self):
             on = ui.read_line(SIMPLIFIED_FILE) != "on"
@@ -650,7 +704,7 @@ def main():
             self.shifted = now
             self.draw_shift()
 
-        shifted = 0
+        shifted, control = 0, None
 
         def draw_shift(self):
             for ch, w in self.caps:

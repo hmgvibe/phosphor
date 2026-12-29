@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+"""隨身碟：surface-usb mount 掛載插著的隨身碟；surface-usb eject 全部安全退出。
+由 surface-usb-mount.service 和 surface-usb-eject.service 執行。只處理 USB 儲存裝置，不碰內建硬碟，也不碰開機用的隨身碟。"""
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+MEDIA = "/run/media/surface"
+STATUS = "/run/surface-usb-error"
+ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+SAFE = "nosuid,nodev,noexec,noatime"
+
+
+def run(*args):
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def report(text):
+    with open(STATUS, "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+
+
+def candidates(text):
+    """從 lsblk 的 JSON 找出可以掛載的分割區：[(裝置, 格式, 資料夾名稱)]。"""
+    out, used = [], set()
+    for disk in json.loads(text)["blockdevices"]:
+        parts = disk.get("children") or [disk]
+        mounts = [m for p in [disk, *parts] for m in p.get("mountpoints") or [] if m]
+        if disk.get("tran") != "usb" or any(not m.startswith(MEDIA + "/") for m in mounts):
+            continue       # 內建硬碟，或系統正從這支隨身碟執行
+        for p in parts:
+            if p.get("fstype") not in ("vfat", "exfat", "ntfs") or (p.get("parttype") or "").lower() == ESP or \
+                    any(p.get("mountpoints") or []):
+                continue
+            name = re.sub(r"[^\w .()-]", "_", (p.get("label") or "").strip()).strip(". ") or p["name"]
+            while name in used or os.path.ismount(os.path.join(MEDIA, name)):
+                name += "_"
+            used.add(name)
+            out.append((p["path"], p["fstype"], name))
+    return out
+
+
+def mounted():
+    with open("/proc/self/mounts", encoding="utf-8") as f:
+        rows = [line.split(" ") for line in f]
+    # 空格在這裡寫成 \040
+    return [(r[0], re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), r[1])) for r in rows if r[1].startswith(MEDIA + "/")]
+
+
+def mount():
+    for device, where in mounted():          # 沒有退出就拔掉的
+        if not os.path.exists(device):
+            run("umount", "-l", where)
+    user = pwd.getpwnam("display")
+    os.makedirs(MEDIA, exist_ok=True)
+    for name in os.listdir(MEDIA):
+        if not os.path.ismount(os.path.join(MEDIA, name)):
+            os.rmdir(os.path.join(MEDIA, name))
+    found = run("lsblk", "-J", "-o", "NAME,PATH,TRAN,FSTYPE,LABEL,PARTTYPE,MOUNTPOINTS")
+    failed = ""
+    for device, kind, name in candidates(found.stdout):
+        where = os.path.join(MEDIA, name)
+        os.makedirs(where, exist_ok=True)
+        owner = f"{SAFE},uid={user.pw_uid},gid={user.pw_gid},umask=022"
+        kind = "ntfs3" if kind == "ntfs" else kind
+        options = owner + {"vfat": ",utf8=1", "exfat": ",iocharset=utf8", "ntfs3": ",iocharset=utf8"}[kind]
+        r = run("mount", "-t", kind, "-o", options, device, where)
+        if r.returncode:                     # Windows 沒有正常關機的 NTFS 只能讀取
+            r = run("mount", "-t", kind, "-o", options + ",ro", device, where)
+        if r.returncode:
+            os.rmdir(where)
+            failed = f"無法讀取隨身碟「{name}」。請在主電腦上檢查它。"
+            print(r.stderr.strip(), file=sys.stderr)
+    report(failed)
+
+
+def eject():
+    os.sync()
+    failed, disks = [], set()
+    for device, where in mounted():
+        r = run("umount", where)
+        if r.returncode:
+            failed.append(os.path.basename(where))
+        else:
+            os.rmdir(where)
+            disks.add(os.path.basename(run("lsblk", "-no", "PKNAME", device).stdout.strip()) or os.path.basename(device))
+    if failed:
+        report(f"「{failed[0]}」還在使用中，請稍後再退出。")
+        sys.exit(1)
+    for d in disks:                          # 讓裝置停止，才能安全拔掉
+        run("blockdev", "--flushbufs", "/dev/" + d)
+        try:
+            with open(f"/sys/block/{d}/device/delete", "w", encoding="ascii") as f:
+                f.write("1")
+        except OSError:
+            pass
+    report("")
+
+
+if __name__ == "__main__":
+    command = {"mount": mount, "eject": eject}.get(sys.argv[1] if len(sys.argv) > 1 else "")
+    if not command:
+        sys.exit(__doc__)
+    command()

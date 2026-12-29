@@ -79,6 +79,9 @@ libxdamage1
 libxrandr2
 libxcb-shm0
 libavcodec61   # 播放 H.264 影片
+# 終端機
+foot
+tmux
 # 懸浮鍵盤的拼音輸入
 librime1t64
 rime-data-luna-pinyin

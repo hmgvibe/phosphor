@@ -1,0 +1,26 @@
+#!/bin/sh
+# 終端機：surface-terminal open | close
+# 裡面用 tmux，所以短按電源鍵回到主畫面時，正在執行的東西會繼續；再打開就接回原本的畫面。輸入 exit 才真的結束。
+set -u
+RUN="${XDG_RUNTIME_DIR:-/tmp}"
+PIDFILE="$RUN/surface-terminal"
+LOG="$HOME/.local/state/terminal.log"
+case "${1:-}" in
+  open)
+    mkdir -p "${LOG%/*}"
+    # 從「檔案」頁看得到的地方開始：更新系統時只有這裡的檔案會保留
+    if mountpoint -q /srv/surface; then cd /srv/surface/files; else mkdir -p "$HOME/Downloads"; cd "$HOME/Downloads"; fi || exit 1
+    foot -c /etc/xdg/foot/phosphor.ini tmux -f /etc/phosphor-tmux.conf new-session -A -s main > "$LOG" 2>&1 &
+    term=$!
+    echo $term > "$PIDFILE"
+    surface-keyboard terminal >> "$LOG" 2>&1 &
+    keys=$!
+    wait $term
+    kill $keys 2>/dev/null
+    wait $keys 2>/dev/null
+    rm -f "$PIDFILE"
+    swaymsg -q 'workspace number 1; [app_id="tw.surface.display"] focus' || true ;;
+  close)
+    pid=$(cat "$PIDFILE" 2>/dev/null) && kill "$pid" 2>/dev/null || true ;;
+  *) sed -n '2p' "$0"; exit 2 ;;
+esac

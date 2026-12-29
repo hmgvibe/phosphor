@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 在虛擬機裡測瀏覽器：從畫面上安裝真正的 Firefox，點輸入欄位讓懸浮鍵盤出現，用滑鼠點按鍵輸入中文和英文，
-# 播放 H.264 影片、調音量，再用電源鍵回到主畫面。需要能連到 mozilla.org。
+# 播放 H.264 影片、調音量，再用電源鍵回到主畫面。接著插上隨身碟測「檔案」頁，最後測終端機。需要能連到 mozilla.org。
 # 用法：sudo tests/browser-test.sh 映像檔 輸出資料夾
 set -Eeuo pipefail
 IMG=$(realpath "${1:?需要映像檔}")
@@ -29,6 +29,13 @@ const show=()=>document.title=`T[${n}${v}${t.value}]`;
 m.ontimeupdate=()=>{if(m.currentTime>1&&m.videoWidth==640&&!v){v='VIDEO ';show()}};
 </script>
 EOF
+# 隨身碟：一個 FAT32 分割區，裡面有中文檔名。虛擬機開著時才插上
+truncate -s 64M "$W/stick.img"
+echo 'start=2048, type=c' | sfdisk -q "$W/stick.img"
+mkfs.vfat -F 32 -n PHOTOS --offset 2048 "$W/stick.img" 64512 > /dev/null
+mkdir "$W/mnt"; mount -o loop,offset=1048576,utf8 "$W/stick.img" "$W/mnt"
+echo hello > "$W/mnt/照片說明.txt"; umount "$W/mnt"
+
 python3 -m http.server --bind 127.0.0.1 --directory "$W/web" 18090 > /dev/null 2>&1 &
 WEB=$!
 
@@ -101,6 +108,52 @@ for c in "shi": p.press(c)
 first = p.words[:]; p.turn(False); print("paging=%s %s" % ("ok" if p.words != first and p.page == 1 and len(first) == 8 else "fail", first)); p.clear(); p.close()
 PY
 as surface-browser remove; [ -e $APP ] || [ -e /home/display/.config/phosphor-browser ] && echo remove=fail || echo remove=ok
+# 檔案頁：插上隨身碟、新增資料夾（用懸浮鍵盤命名）、複製、安全退出
+K=/run/media/surface/PHOTOS
+echo FILES
+until_ok usb_mount 40 mountpoint -q $K
+grep " $K " /proc/mounts; ls -la $K
+grep " $K " /proc/mounts | grep -q noexec && [ -e "$K/照片說明.txt" ] && echo usb_name=ok || echo usb_name=fail
+echo STICK
+until_ok folder 60 test -d $K/ab
+until_ok name_keyboard_ended 10 sh -c '! pgrep -u display -f surface-keyboard'
+as python3 - <<'PY'
+import sys
+sys.path.insert(0, "/usr/local/share/surface"); sys.dont_write_bytecode = True
+import files
+usb, home = files.MEDIA + "/PHOTOS", "/home/display/Downloads"
+print("places=%s" % files.places("/home/display"))
+files.Transfer([usb + "/照片說明.txt"], home, False).run()
+files.rename(home + "/照片說明.txt", "新名稱.txt")
+files.Transfer([home + "/新名稱.txt"], usb + "/ab", True).run()
+print("transfer=%s" % ("ok" if open(usb + "/ab/新名稱.txt").read() == "hello\n" and not files.listing(home) else "fail"))
+PY
+echo COPIED
+until_ok eject 40 test ! -e $K
+until_ok unplugged 10 sh -c '! lsblk -no LABEL | grep -q PHOTOS'
+echo EJECTED
+# 終端機：用懸浮鍵盤輸入指令；電源鍵只收起畫面，再打開會接回原本的工作
+terminal() { tree | grep -q '"app_id": "foot"'; }
+no_terminal() { ! terminal; }
+until_ok terminal 30 terminal
+until_ok terminal_keyboard 10 pgrep -u display -f 'surface-keyboard terminal'
+sleep 3; echo TERMINAL
+until_ok terminal_typed 40 test -e /home/display/Downloads/xy
+echo "terminal_size=$(tree | python3 -c '
+import json, sys
+def walk(n):
+    yield n
+    for k in n.get("nodes", []) + n.get("floating_nodes", []): yield from walk(k)
+print([(n["rect"]["width"], n["rect"]["height"]) for n in walk(json.load(sys.stdin)) if n.get("app_id") == "foot"])')"
+echo TYPED
+until_ok terminal_back 30 no_terminal
+until_ok terminal_keyboard_ended 10 sh -c '! pgrep -u display -f surface-keyboard'
+as surface-session terminal > /var/tmp/terminal.log 2>&1 &
+until_ok terminal_again 20 terminal; sleep 2
+as tmux capture-pane -p -t main | grep -q 'touch xy' && echo terminal_kept=ok || echo terminal_kept=fail
+as tmux send-keys -t main exit Enter; until_ok terminal_exit 20 no_terminal
+[ -e "$R/surface-terminal" ] && echo terminal_pid=fail || echo terminal_pid=ok
+cat /var/tmp/terminal.log /home/display/.local/state/terminal.log | tail -8; journalctl -q --no-pager -u 'surface-usb-*' | tail -8
 echo "--- browser.log"; tail -n 15 /home/display/.local/state/browser.log; cat /var/tmp/open.log
 echo "--- sway.log"; tail -n 12 /home/display/.local/state/sway.log
 echo "--- user services"; as systemctl --user --failed --no-legend --plain
@@ -119,6 +172,7 @@ qemu-system-x86_64 -machine q35,accel=$accel -cpu max -smp 4 -m 4096 -display no
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
   -drive if=pflash,format=raw,file="$W/vars.fd" \
   -device qemu-xhci -drive if=none,id=usb,format=raw,file="$W/usb.img" -device usb-storage,drive=usb,bootindex=1 \
+  -drive if=none,id=stick,format=raw,file="$W/stick.img" \
   -device usb-tablet -audiodev none,id=snd -device ich9-intel-hda -device hda-output,audiodev=snd \
   -vga none -device virtio-vga,edid=on,xres=2736,yres=1824 -nic user -serial file:"$LOG" \
   -monitor unix:"$W/mon",server,nowait -qmp unix:"$W/qmp",server,nowait \
@@ -135,10 +189,13 @@ tr -d '\r' < "$LOG" | sed -n '/^mem_before/,$p'
 bad=0
 check() { grep -qE "^$1" <(tr -d '\r' < "$LOG") || { echo "沒有通過：$1" >&2; bad=1; }; }
 check 'preinstalled=no'
-for t in install window keyboard_running back_key keyboard_ended page video chinese english outside volume close pid_file rime_user script paging remove; do
+for t in install window keyboard_running back_key keyboard_ended page video chinese english outside volume close pid_file rime_user script paging remove \
+  usb_mount usb_name folder name_keyboard_ended transfer eject unplugged terminal terminal_keyboard terminal_typed terminal_back \
+  terminal_keyboard_ended terminal_again terminal_kept terminal_exit terminal_pid; do
   check "$t=ok"
 done
 check '\[通過\] 找到喇叭'
 check 'width=\[\(2736, 1824\)\]'   # 填滿螢幕，沒有多出標題列
+check 'terminal_size=\[\(2736, (9|10|11)[0-9]+\)\]'   # 懸浮鍵盤在下方時，終端機要讓出位置
 check 'BROWSER-END'
 exit $bad

@@ -120,4 +120,45 @@ shot("typed")
 click(400, 400)           # 鍵盤還開著時，網頁其他地方要點得到
 reach("outside=", 40)
 shot("outside")
-reach("BROWSER-END", 90)
+reach("FILES", 90)
+time.sleep(1)
+click(2445, 141, 2)       # 菜單
+click(1368, 650, 2)       # 檔案
+shot("files")
+hmp("device_add usb-storage,drive=stick,id=stick")   # 插上隨身碟
+reach("STICK", 60)
+time.sleep(4)
+shot("stick")
+click(1368, 465, 2)       # 第二個位置：隨身碟
+click(1368, 268, 1)       # 第一個檔案
+shot("picked")
+click(1368, 268, 1)
+click(2516, 126, 3)       # 新資料夾
+shot("name")
+tap("lang")               # 前面最後用的是英文，換回中文再換回來，確認兩種都行
+tap("lang")
+for ch in "ab":
+    tap(ch)
+shot("named")
+tap("ok")
+reach("COPIED", 90)
+time.sleep(1)
+shot("folder")
+click(190, 126, 2)        # 返回，再按安全退出
+click(2467, 126, 2)
+reach("EJECTED", 60)
+time.sleep(3)
+shot("ejected")
+click(190, 126, 2)
+click(2215, 650, 1)       # 終端機
+reach("TERMINAL", 60)
+for ch in "touch":
+    tap(ch)
+tap("space")
+for ch in "xy":
+    tap(ch)
+tap("ok")
+reach("TYPED", 60)
+shot("terminal")
+hmp("system_powerdown")
+reach("BROWSER-END", 150)

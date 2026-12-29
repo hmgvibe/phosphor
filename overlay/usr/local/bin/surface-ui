@@ -3,8 +3,10 @@
 import ctypes
 import glob
 import http.client
+import importlib.util
 import json
 import os
+import pathlib
 import re
 import signal
 import socket
@@ -13,6 +15,12 @@ import subprocess
 import sys
 import threading
 import time
+
+sys.dont_write_bytecode = True
+_spec = importlib.util.spec_from_file_location(
+    "surface_files", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../share/surface/files.py"))
+files = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(files)
 
 CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "surface-display")
 HOST_FILE = os.path.join(CONF, "host")
@@ -259,6 +267,9 @@ def browser_state(version, line):
     if version:
         return "on", f"Firefox {version}", "", 1
     return ("error", "沒有裝成功", text, 0) if state == "error" else ("", "還沒有安裝", "", 0)
+
+
+USB_ERROR = "/run/surface-usb-error"      # surface-usb：讀不到或退不出隨身碟的原因
 
 
 def disk_busy(line):
@@ -667,6 +678,13 @@ button.auto:checked .knob { margin-left: 42px; background: #ffffff; }
 button.option { min-height: 132px; padding: 0 40px; border-radius: 24px; font-size: 42px;
                 background: #232a32; border: 4px solid #232a32; }
 .warn { color: #ff9b8f; font-size: 40px; }
+button.file { min-height: 112px; padding: 0 36px; border-radius: 24px; font-size: 38px; background: #181e25; }
+button.file:active { background: #2a333d; }
+.file .note { font-size: 30px; color: #9aa7b4; }
+.file .kind { font-size: 30px; color: #6b7885; }
+button.pick { min-width: 112px; min-height: 112px; padding: 0; border-radius: 24px; background: #181e25; color: #6b7885; font-size: 44px; }
+button.pick:checked { background: #2f6fde; color: #ffffff; }
+.bar button { min-height: 96px; padding: 0 32px; }
 button.danger:disabled { background: #2a2226; color: #6b7885; }
 progressbar trough { min-height: 24px; border-radius: 12px; background: #232a32; border: none; }
 progressbar progress { min-height: 24px; border-radius: 12px; background: #2f6fde; border: none; }
@@ -879,6 +897,11 @@ def main():
             self.auto = Auto()
             self.beat = 0
             self.adding = False      # 正在安裝或移除瀏覽器
+            self.keyboard = None     # 替檔案命名時的懸浮鍵盤
+            self.clip = None         # 檔案頁：等著貼上的 (路徑清單, 是不是移動)
+            self.job = None          # 檔案頁：正在執行的複製或移動
+            self.job_note = ""       # 檔案頁：上一個動作的結果
+            self.newest = False      # 檔案頁：依時間排序
             self.popup = False
             self.noticed = None      # 目前顯示的更新提示
             self.installing = False  # 安裝中不熄屏、不連線、不能返回
@@ -1023,7 +1046,7 @@ def main():
 
         def show_brightness(self):
             """音量鍵調過亮度，或瀏覽器開著時調過音量。"""
-            sound = self.mode() == "browser"
+            sound = self.mode() == "browser" and self.kind == "browser"
             volume = read_line(VOLUME_FILE)
             level = (int(volume) if volume.isdigit() else None) if sound else brightness_percent(read_line(BRIGHTNESS_FILE))
             if level is None or self.auto.blank:
@@ -1046,7 +1069,7 @@ def main():
         def mode(self):
             if not self.busy:
                 return None
-            if self.kind == "browser":
+            if self.kind in ("browser", "terminal"):
                 return "browser"
             return "stream" if self.kind == "pair" or os.path.exists(CLI_FILE) else "gui"
 
@@ -1221,6 +1244,8 @@ def main():
 
         def say(self, text):
             """連線區的說明，沒有要說的就不占位置。"""
+            if not self.live:      # 從「檔案」頁打開瀏覽器時，不在主畫面
+                return
             self.live["message"].set_label(text)
             self.live["message"].set_visible(bool(text))
 
@@ -1230,6 +1255,10 @@ def main():
             def moonlight():
                 self.home()   # 連線狀態顯示在主畫面，離開 Moonlight 後也回到那裡
                 self.session("open")
+
+            def terminal():
+                self.home()
+                self.session("terminal")
             grid = Gtk.Grid(column_homogeneous=True, column_spacing=28, row_spacing=28, margin_top=24)
             disk = [("硬碟", disk_state(read_line(DISK_STATUS))[1], self.disk_page)] if os.path.exists(INSTALLED) else []
             items = [tile(name, note, action)[0] for name, note, action in (
@@ -1237,6 +1266,8 @@ def main():
                 ("主電腦", read_line(HOST_FILE) or "還沒設定", self.host_page),
                 ("Moonlight", "其他程式、串流設定", moonlight),
                 ("瀏覽器", browser_state(browser_version(), read_line(BROWSER_STATUS))[1], self.browser_page),
+                ("檔案", f"正在{'移動' if self.job.move else '複製'}…" if self.job else "下載、資料碟、隨身碟", self.files_page),
+                ("終端機", "輸入指令", terminal),
                 ("鏡頭", camera_text(), self.camera_page),
                 *disk,
                 ("系統檢查與更新", "Phosphor 版本 " + (read_line("/etc/phosphor-version") or "?"), self.check_page))]
@@ -1365,7 +1396,7 @@ def main():
                 os.remove(MANUAL_FILE)
             except OSError:
                 pass
-            self.say("正在打開瀏覽器…短按電源鍵可以隨時返回" if args[0] == "browser" else "正在啟動…短按電源鍵可以隨時返回")
+            self.say({"browser": "正在打開瀏覽器…", "terminal": "正在打開終端機…"}.get(args[0], "正在啟動…") + "短按電源鍵可以隨時返回")
             self.busy += 1
 
             def done(result):
@@ -1375,7 +1406,7 @@ def main():
                     return
                 manual = os.path.exists(MANUAL_FILE)
                 # 配對成功後接著自動連線；其他情況只有意外中斷才重試
-                browser = self.kind == "browser"
+                browser = self.kind in ("browser", "terminal")
                 retry = ok if self.kind == "pair" else not manual and not browser and (
                     self.lost or not ok or (self.kind == "stream" and stream_state() == "lost"))
                 self.auto.ended(time.monotonic(), time.monotonic() - self.started_at, retry)
@@ -1383,7 +1414,7 @@ def main():
                     if self.kind == "pair" and not ok:
                         text = f"配對沒有完成。{out[-120:]}"
                     elif browser and not ok:
-                        text = out[-120:] or "瀏覽器沒有正常結束。"
+                        text = out[-120:] or "沒有正常結束，請再試一次。"
                     elif self.kind == "stream" and retry:
                         text = "連線中斷，主電腦可用時會自動重試。" if self.auto.tries < Auto.TRIES \
                             else "連不上，請確認主電腦後按「連線」。"
@@ -1808,6 +1839,244 @@ def main():
             draw()
             GLib.timeout_add(500, refresh)
 
+        # 檔案：先選位置，再瀏覽資料夾。實際動作都在 files.py
+        def files_page(self):
+            area = box(gap=28, margin_top=24)
+
+            def service(what, then):
+                self.background(lambda: run(["systemctl", "--no-ask-password", "start", f"surface-usb-{what}.service"]), then)
+
+            def eject():
+                out.set_sensitive(False)
+                def done(result):
+                    seen[2] = "可以拔掉隨身碟了。" if result[0] else ""
+                    draw()
+                service("eject", done)
+            out = button("安全退出隨身碟", eject)
+            self.page("檔案", area, actions=(out,), back=self.settings_page)
+            seen = [None, None, ""]  # 插著的 USB 裝置、目前列出的位置、退出後的提示
+
+            def draw():
+                if not area.get_root():
+                    return
+                found = files.places(os.path.expanduser("~"))
+                seen[1] = found
+                while area.get_first_child():
+                    area.remove(area.get_first_child())
+                for name, path in found:
+                    area.append(choice(name, files.free_text(path), lambda name=name, path=path: self.folder_page(name, path, path)))
+                sticks = any(p.startswith(files.MEDIA) for _, p in found)
+                out.set_visible(sticks)
+                out.set_sensitive(not self.job)
+                problem = read_line(USB_ERROR)
+                area.append(label(problem or ("" if sticks else seen[2]) or ("" if sticks else "插上隨身碟就會出現在這裡。"),
+                                  "warn" if problem else "state", wrap=True, xalign=0))
+
+            def look():
+                """插上或拔掉隨身碟時自動更新。"""
+                if not area.get_root():
+                    return False
+                now = sorted(glob.glob("/dev/disk/by-path/*-usb-*"))
+                if now != seen[0]:
+                    first, seen[0] = seen[0] is None, now
+                    if now or not first:
+                        service("mount", lambda _: draw())
+                elif files.places(os.path.expanduser("~")) != seen[1]:
+                    draw()
+                return True
+            draw()
+            look()
+            GLib.timeout_add_seconds(2, look)
+
+        def folder_page(self, place, root, folder):
+            picked, rows = [], []
+            again = lambda: self.folder_page(place, root, folder)
+            parent = os.path.dirname(folder)
+            back = self.files_page if folder == root else lambda: self.folder_page(place, root, parent)
+
+            def order():
+                self.newest = not self.newest
+                again()
+
+            def create():
+                self.name_page("新資料夾", "", lambda name: files.new_folder(folder, name), again)
+            listbox, bar = box(gap=14), box(False, gap=20)
+            bar.add_css_class("bar")
+            self.page(place if folder == root else os.path.basename(folder),
+                      Gtk.ScrolledWindow(child=listbox, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER), bar, back=back,
+                      actions=(button("依時間" if self.newest else "依名稱", order), button("新資料夾", create)))
+            opening = [False]
+
+            def attempt(work):
+                """在背景執行，回傳錯誤說明；成功是空白。"""
+                try:
+                    work()
+                except files.Problem as e:
+                    return str(e)
+                return ""
+
+            def finish(problem):
+                self.job_note = problem
+                if bar.get_root():
+                    again()
+
+            def view():
+                if not browser_version():
+                    self.job_note = "要先在「菜單」→「瀏覽器」安裝 Firefox，才能在這裡打開檔案。"
+                elif not self.busy:
+                    self.job_note, opening[0] = "正在打開…短按電源鍵可以回到這裡", True
+                    self.session("browser", pathlib.Path(picked[0]).as_uri())
+                draw_bar()
+
+            def take(move):
+                self.clip, self.job_note = (list(picked), move), ""
+                for w in rows:
+                    w.set_active(False)
+                draw_bar()
+
+            def paste():
+                (paths, move), self.clip = self.clip, None
+                self.job = job = files.Transfer(paths, folder, move)
+
+                def done(problem):
+                    self.job = None
+                    finish(problem or ("已移動。" if move else "已複製。"))
+                self.background(lambda: attempt(job.run), done)
+                draw_bar()
+
+            def drop():
+                self.clip = None
+                draw_bar()
+
+            def erase(w):
+                text = f"再按一次刪除 {len(picked)} 個，無法復原"
+                if w.get_label() != text:
+                    w.set_label(text)
+                    return
+                w.set_sensitive(False)
+                self.background(lambda: attempt(lambda: files.delete(list(picked))), lambda problem: finish(problem or "已刪除。"))
+
+            def rename():
+                old = picked[0]
+                self.name_page("重新命名", os.path.basename(old), lambda name: files.rename(old, name), again)
+
+            def draw_bar():
+                while bar.get_first_child():
+                    bar.remove(bar.get_first_child())
+                put = bar.append
+                bar.set_visible(bool(self.job or self.clip or picked or self.job_note))
+                if self.job:
+                    job, words = self.job, label("", "state", xalign=0, width_chars=12)
+                    line = Gtk.ProgressBar(hexpand=True, valign=Gtk.Align.CENTER)
+                    for w in (words, line, button("取消", job.cancel)):
+                        put(w)
+
+                    def show():
+                        if self.job is not job or not words.get_root():
+                            return False
+                        part = min(1, job.done / job.size) if job.size else 0
+                        line.set_fraction(part)
+                        words.set_label(f"正在{'移動' if job.move else '複製'} {part:.0%}")
+                        return True
+                    show()
+                    GLib.timeout_add(300, show)
+                elif self.clip:
+                    paths, move = self.clip
+                    put(label(f"{'移動' if move else '複製'} {len(paths)} 個到這裡？", "state", xalign=0, hexpand=True))
+                    put(button("取消", drop))
+                    put(button("移到這裡" if move else "貼到這裡", paste, "main"))
+                elif picked:
+                    one = picked[0] if len(picked) == 1 else ""
+                    # 有提示時先顯示提示，例如還沒安裝 Firefox
+                    put(label(self.job_note or (os.path.basename(one) if one else f"已選 {len(picked)} 個"), "state", xalign=0,
+                              hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE))
+                    if one and files.viewable(one) and not files.is_folder(one):
+                        put(button("打開", view, "main"))
+                    put(button("複製", lambda: take(False)))
+                    put(button("移動", lambda: take(True)))
+                    if one:
+                        put(button("重新命名", rename))
+                    remove = button("刪除", lambda: erase(remove), "danger")
+                    put(remove)
+                elif self.job_note:
+                    put(label(self.job_note, "state", xalign=0, hexpand=True, wrap=True))
+
+            def add(item):
+                name, inside, _, _ = item
+                path = os.path.join(folder, name)
+                pick = Gtk.ToggleButton(label="○", focus_on_click=False)
+                pick.add_css_class("pick")
+
+                def toggled(w):
+                    on = w.get_active()
+                    w.set_label("✓" if on else "○")
+                    (picked.append if on else picked.remove)(path)
+                    self.job_note = ""
+                    draw_bar()
+                pick.connect("toggled", toggled)
+                rows.append(pick)
+                open_it = (lambda: self.folder_page(place, root, path)) if inside else (lambda: pick.set_active(not pick.get_active()))
+                main = button("", open_it, "file")
+                line = box(False)
+                line.append(label(name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE))
+                line.append(label(files.note(item), "note"))
+                line.append(label("›" if inside else "", "kind", width_chars=2))
+                main.set_child(line)
+                main.set_hexpand(True)
+                row = box(False, gap=14)
+                row.append(pick)
+                row.append(main)
+                listbox.append(row)
+
+            try:
+                found = files.listing(folder, self.newest)
+            except files.Problem as e:
+                found = []
+                self.job_note = f"無法打開這個資料夾：{e}"
+            for item in found[:files.LIMIT]:
+                add(item)
+            if len(found) > files.LIMIT:
+                listbox.append(label(f"還有 {len(found) - files.LIMIT} 個沒有列出，請在主電腦上整理。", "state", xalign=0))
+            if not found:
+                listbox.append(label("這裡沒有檔案。", "state", xalign=0))
+            draw_bar()
+
+            def watch():
+                if not bar.get_root():
+                    return False
+                if opening[0] and not self.busy:    # 瀏覽器關閉了
+                    opening[0], self.job_note = False, ""
+                    draw_bar()
+                return True
+            GLib.timeout_add_seconds(1, watch)
+
+        def name_page(self, title, text, accept, back):
+            """輸入檔名。用懸浮鍵盤，才能輸入中文。accept 遇到問題時丟出 files.Problem。"""
+            entry = Gtk.Entry(text=text, hexpand=True)
+            note = label("", "warn", wrap=True, xalign=0)
+
+            def ok(*_):
+                try:
+                    accept(entry.get_text())
+                except files.Problem as e:
+                    note.set_label(str(e))
+                else:
+                    self.job_note = ""
+                    back()
+            row = box(False)
+            row.append(entry)
+            row.append(button("確定", ok, "main", "choice"))
+            self.page(title, row, note, back=back)
+            entry.connect("activate", ok)
+            entry.grab_focus()
+            # 選取副檔名前面的部分，直接打字就能換掉
+            end = text.rfind(".")
+            entry.select_region(0, end if end > 0 else -1)
+            try:
+                self.keyboard = subprocess.Popen(["surface-keyboard"])
+            except OSError:
+                note.set_label("懸浮鍵盤無法啟動，請接上實體鍵盤。")
+
         # 安裝到內建硬碟。會清空硬碟，所以要勾選兩項、再到下一頁確認
         def install_page(self):
             state = label("正在檢查內建硬碟…", "state", wrap=True, xalign=0)
@@ -2030,6 +2299,11 @@ def main():
                 cam["pipeline"] = None
 
         def stop_camera(self):
+            """離開頁面時呼叫：停止鏡頭，也收起命名用的鍵盤。"""
+            if self.keyboard:
+                self.keyboard.terminate()
+                self.background(self.keyboard.wait, lambda _: None)
+                self.keyboard = None
             cam, self.camera = self.camera, None
             if cam:
                 self.stop_pipeline(cam)

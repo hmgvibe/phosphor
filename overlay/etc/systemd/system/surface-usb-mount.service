@@ -1,0 +1,6 @@
+[Unit]
+Description=掛載插著的隨身碟（打開「檔案」頁時）
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/surface-usb mount
