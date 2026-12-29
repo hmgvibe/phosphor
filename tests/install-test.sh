@@ -236,7 +236,7 @@ QPID=
 tr -d '\r' < "$OUT/update.txt" | grep -aE '^(BOOT|disk_|update_|mid=|marker=|confirmed=|rolled_back|still_old|done=|trial|bad version|UPDATE)|surface-update' || true
 [ "$(tr -d '\r' < "$OUT/update.txt" | grep -a '^mid=' | sort -u | wc -l)" = 1 ] || { echo "沒有通過：更新後 machine-id 改變" >&2; badid=1; }
 
-for n in check install1 install2 install3 install4 install5 installed notice; do
+for n in check install1 install2 install3 install4 install5 installed disk notice; do
   if [ -s "$W/$n.ppm" ]; then pnmtopng "$W/$n.ppm" > "$OUT/$n.png"; fi
 done
 
