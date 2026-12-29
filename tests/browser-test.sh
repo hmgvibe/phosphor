@@ -140,6 +140,11 @@ as swaymsg -r -t get_seats | grep '"capabilities"'
 ev=$(grep -l 'Test touchscreen' /sys/class/input/event*/device/name | cut -d/ -f5)
 (timeout 150 cat "/dev/input/$ev" | od -An -tx2 -v -w24 > /var/tmp/touch-events) &
 echo "ev=$ev"; stty -F /dev/ttyS1 -a | head -3
+echo TOUCH0; sleep 12
+# 重新啟動主畫面，讓它一開始就看得到觸控螢幕，並記下收到的事件
+pkill -u display -f 'while :; do surface-ui'; pkill -u display -f /usr/local/bin/surface-ui; sleep 1
+as swaymsg -q exec "sh -c 'WAYLAND_DEBUG=1 exec surface-ui 2> /var/tmp/ui-wayland.log'"
+sleep 8; pgrep -u display -af surface-ui
 echo FILES
 until_ok usb_mount 40 mountpoint -q $K
 grep " $K " /proc/mounts; ls -la $K
@@ -186,6 +191,7 @@ as tmux capture-pane -p -t main | grep -q 'touch xy' && echo terminal_kept=ok ||
 as tmux send-keys -t main exit Enter; until_ok terminal_exit 20 no_terminal
 [ -e "$R/surface-terminal" ] && echo terminal_pid=fail || echo terminal_pid=ok
 cat /var/tmp/terminal.log /home/display/.local/state/terminal.log | tail -8; journalctl -q --no-pager -u 'surface-usb-*' | tail -8
+echo "--- wayland"; grep -cE 'wl_touch' /var/tmp/ui-wayland.log; grep -E 'capabilities|get_touch|wl_touch' /var/tmp/ui-wayland.log | head -n 30
 echo "--- touch"; tail -n 60 /var/tmp/touch.log; wc -l < /var/tmp/touch-events; head -n 16 /var/tmp/touch-events
 echo "--- browser.log"; tail -n 15 /home/display/.local/state/browser.log; cat /var/tmp/open.log
 echo "--- sway.log"; tail -n 12 /home/display/.local/state/sway.log
