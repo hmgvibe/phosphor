@@ -489,7 +489,7 @@ def main():
         def __init__(self):
             self.terminal = sys.argv[1:] == ["terminal"]
             self.place_file = PLACE_FILE + ("-terminal" if self.terminal else "")
-            self.spacer = None
+            self.room = 0
             self.letters = True
             self.folded = False      # 使用者按了「收起」：只留一個小按鈕，按了才再打開
             self.hiding = 0
@@ -536,26 +536,14 @@ def main():
             self.origin = None
 
         def reserve(self):
-            """終端機：鍵盤在下方時，用一條看不見的視窗向 Sway 預留高度。"""
+            """終端機：鍵盤在下方時，請 Sway 在終端機下面留白，才不會擋住游標。"""
             if not self.terminal:
                 return
-            room = self.size[1] - self.place[1] + 12
-            on = self.win.get_visible() and not self.folded and self.place[1] + HEIGHT > self.size[1] - 160
-            if on and not self.spacer:
-                self.spacer = w = Gtk.Window(child=Gtk.Box())
-                Layer.init_for_window(w)
-                Layer.set_namespace(w, "phosphor-keyboard-room")
-                Layer.set_layer(w, Layer.Layer.BOTTOM)
-                Layer.set_keyboard_mode(w, Layer.KeyboardMode.NONE)
-                for edge in (Layer.Edge.LEFT, Layer.Edge.RIGHT, Layer.Edge.BOTTOM):
-                    Layer.set_anchor(w, edge, True)
-                w.set_default_size(1, 1)
-            if on:
-                Layer.set_exclusive_zone(self.spacer, room)
-                self.spacer.present()
-            elif self.spacer:
-                self.spacer.destroy()
-                self.spacer = None
+            low = self.place[1] + HEIGHT > self.size[1] - 160
+            room = self.size[1] - self.place[1] + 12 if self.win.get_visible() and not self.folded and low else 0
+            if room != self.room:
+                self.room = room
+                ui.run(["swaymsg", "-q", f"gaps bottom current set {int(room)}"], timeout=2)
 
         def region(self):
             """只有看得到的部分接收觸控。"""

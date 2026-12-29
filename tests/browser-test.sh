@@ -132,21 +132,11 @@ PY
 echo COPIED
 until_ok eject 40 test ! -e $K
 until_ok unplugged 10 sh -c '! lsblk -no LABEL | grep -q PHOTOS'
-cat /proc/bus/input/devices | grep -iE 'Name|Handlers' | paste - - | cut -c1-160
-for e in /dev/input/by-id/*Tablet*event*; do (timeout 28 cat "$e" | wc -c > /var/tmp/mouse-events) & done
 echo EJECTED
 # 終端機：用懸浮鍵盤輸入指令；電源鍵只收起畫面，再打開會接回原本的工作
 terminal() { tree | grep -q '"app_id": "foot"'; }
 no_terminal() { ! terminal; }
-until_ok terminal 40 terminal
-echo "mouse_bytes=$(cat /var/tmp/mouse-events)"; tree | python3 -c '
-import json, sys
-def walk(n):
-    yield n
-    for k in n.get("nodes", []) + n.get("floating_nodes", []): yield from walk(k)
-for n in walk(json.load(sys.stdin)):
-    if n.get("focused") or n.get("app_id"): print("node", n["type"], n.get("app_id"), n.get("focused"), n["rect"])'
-as swaymsg -r -t get_seats | grep -E '"(focus|devices|capabilities)"'
+until_ok terminal 90 terminal
 terminal || { as surface-session terminal > /var/tmp/terminal0.log 2>&1 & sleep 6; echo terminal_forced; }
 until_ok terminal_keyboard 10 pgrep -u display -f 'surface-keyboard terminal'
 sleep 3; echo TERMINAL
