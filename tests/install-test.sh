@@ -109,6 +109,16 @@ before=$(sfdisk -d /dev/nvme0n1 | grep -E 'phosphor-(esp|a|b)"')
 runuser -u display -- systemctl --no-ask-password start surface-disk-create.service && echo create=ok || echo create=fail
 [ "$before" = "$(sfdisk -d /dev/nvme0n1 | grep -E 'phosphor-(esp|a|b)"')" ] && echo others_same=ok
 disk_on disk_created
+# 硬碟頁的空間分佈圖：一般使用者也要讀得到每一段
+runuser -u display -- env HOME=/home/display python3 - <<'PY'
+import importlib.machinery, importlib.util, sys
+sys.dont_write_bytecode = True
+l = importlib.machinery.SourceFileLoader("ui", "/usr/local/bin/surface-ui")
+ui = importlib.util.module_from_spec(importlib.util.spec_from_loader("ui", l)); l.exec_module(ui)
+total, parts = ui.disk_map(ui.run(ui.LSBLK)[1])
+print(total, parts)
+print("map=%s" % ("ok" if [p[0] for p in parts] == ["boot", "system", "spare", "data"] and parts[1][4] > 0 and "剩" in parts[3][3] else "fail"))
+PY
 runuser -u display -- systemctl --no-ask-password start surface-disk-create.service && echo create_again=fail || echo create_again=refused
 systemctl --failed --no-legend
 echo SECOND-END
@@ -128,7 +138,7 @@ tr -d '\r' < "$OUT/install.txt" | sed -n '/^root=/,$p'
 echo "== 拿掉 USB，從內建硬碟開機"
 boot "$OUT/installed.txt" "$W/second.sh"
 wait_for "$OUT/installed.txt" SECOND-END 260 || true
-keys shot:installed || true
+keys shot:installed shift-tab shift-tab ret wait:3 tab tab tab tab tab tab tab ret wait:4 shot:disk || true
 kill "$QPID" 2>/dev/null || true; wait "$QPID" 2>/dev/null || true
 QPID=
 tr -d '\r' < "$OUT/installed.txt" | sed -n '/^root=/,$p'
@@ -250,7 +260,7 @@ check installed 'again=refused'
 check installed 'slot=a a'
 [ -z "${badid:-}" ] || bad=1
 check installed 'sizes=.*phosphor-esp:512 phosphor-a:3840 phosphor-b:3840 phosphor-data:1[0-9]{4} '
-for t in disk_installed unmount create others_same disk_created; do check installed "$t=ok"; done
+for t in disk_installed unmount create others_same disk_created map; do check installed "$t=ok"; done
 check installed 'create_again=refused'
 for t in wrong_password=refused no_password=refused transfer=ok dropped=ok; do check disk "$t"; done
 check update 'disk_clients=.*10.0.2.2'

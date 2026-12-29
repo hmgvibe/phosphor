@@ -700,6 +700,45 @@ class Keyboard(unittest.TestCase):
             tell(event(method, 6))
 
 
+class Space(unittest.TestCase):
+    """硬碟頁的空間分佈圖。"""
+    GB = 1 << 30
+
+    def disk(self, sizes, total=238):
+        at, parts = 2048, []
+        for i, (label, size, mount) in enumerate(sizes, 1):
+            parts.append({"name": f"nvme0n1p{i}", "size": int(size * self.GB), "start": at, "partlabel": label, "mountpoints": [mount]})
+            at += int(size * self.GB) // 512
+        usb = {"name": "sda", "size": 32 * self.GB, "start": None, "partlabel": None, "mountpoints": [None],
+               "children": [{"name": "sda1", "size": 32 * self.GB, "start": 2048, "partlabel": "x", "mountpoints": ["/run/media/surface/K"]}]}
+        return json.dumps({"blockdevices": [usb, {"name": "nvme0n1", "size": total * self.GB, "start": None, "children": parts[::-1]}]})
+
+    def test_map(self):
+        ui, g = load_ui(), self.GB
+        usage = {"/": (3 * g, 12 * g), "/srv/surface": (20 * g, 180 * g)}.get
+        base = [("phosphor-esp", .5, None), ("phosphor-a", 16, None), ("phosphor-b", 16, "/")]
+        total, parts = ui.disk_map(self.disk(base), usage)
+        self.assertEqual(total, 238 * g)
+        self.assertEqual([p[:2] for p in parts], [("boot", "開機"), ("spare", "備用系統"), ("system", "系統"), ("free", "未使用")])
+        self.assertEqual((parts[2][3], parts[2][4]), ("已用 3.0 GB，共 16 GB", .2))
+        self.assertLessEqual(abs(sum(p[2] for p in parts) - total), 1 << 20)       # 每一段加起來是整個硬碟
+        parts = ui.disk_map(self.disk(base + [("phosphor-data", 205.49, "/srv/surface")]), usage)[1]
+        self.assertEqual([p[0] for p in parts], ["boot", "spare", "system", "data"])
+        self.assertEqual((parts[3][3], parts[3][4]), ("已用 20 GB，剩 180 GB", .1))
+        parts = ui.disk_map(self.disk(base + [("phosphor-data", 205.49, None)]), usage)[1]
+        self.assertEqual(parts[3][4], 0)          # 還沒掛載時只顯示大小
+        for junk in ("", "[]", "{}", '{"blockdevices": [{"name": "x", "children": [{"start": null}]}]}'):
+            self.assertEqual(ui.disk_map(junk, usage), (0, []))
+
+    def test_widths(self):
+        w = load_ui().bar_widths
+        self.assertEqual(w([1, 1], 100), [50, 50])
+        for sizes in ([1, 32, 32, 411], [1], [1, 1, 100000], [5, 0, 7]):
+            got = w(sizes, 2500)
+            self.assertTrue(2500 - len(sizes) <= sum(got) <= 2500, got)
+            self.assertGreaterEqual(min(got), 16)
+
+
 class Manager(unittest.TestCase):
     """「檔案」頁的動作和隨身碟。"""
     def setUp(self):

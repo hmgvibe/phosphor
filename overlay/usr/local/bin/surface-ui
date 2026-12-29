@@ -238,6 +238,69 @@ def disk_state(line):
         return "", "給主電腦存檔", ""
 
 
+LSBLK = ["lsblk", "-Jb", "-o", "NAME,SIZE,START,PARTLABEL,MOUNTPOINTS"]
+
+
+def space(path):
+    """回傳 (已用, 剩餘)；讀不到時是 None。"""
+    try:
+        s = os.statvfs(path)
+        return (s.f_blocks - s.f_bfree) * s.f_frsize, s.f_bavail * s.f_frsize
+    except OSError:
+        return None
+
+
+def disk_map(text, usage=space):
+    """把 lsblk 的 JSON 變成系統所在硬碟的空間分佈：(總共, [(種類, 名稱, 大小, 說明, 已用比例)])，照硬碟上的順序排。"""
+    size_text = files.size_text
+    try:
+        for disk in json.loads(text)["blockdevices"]:
+            parts = sorted(disk.get("children") or [], key=lambda p: int(p["start"]))
+            if not any("/" in (p.get("mountpoints") or []) for p in parts):
+                continue
+            total, at, out = int(disk["size"]), 0, []
+
+            def gap(end):
+                if end - at > 64 << 20:      # 對齊用的小空隙不列
+                    out.append(("free", "未使用", end - at, size_text(end - at), 0))
+            for p in parts:
+                start, size = int(p["start"]) * 512, int(p["size"])      # start 的單位固定是 512 位元組
+                gap(start)
+                at = start + size
+                name, mounts = p.get("partlabel") or "", p.get("mountpoints") or []
+                kind, title, note, used = "other", name or p["name"], size_text(size), 0
+                if name == "phosphor-esp":
+                    kind, title = "boot", "開機"
+                elif "/" in mounts:
+                    kind, title, got = "system", "系統", usage("/")
+                    if got:
+                        used, note = got[0] / max(1, sum(got)), f"已用 {size_text(got[0])}，共 {size_text(size)}"
+                elif name in ("phosphor-a", "phosphor-b"):
+                    kind, title, note = "spare", "備用系統", f"{size_text(size)}，更新時使用"
+                elif name == "phosphor-data":
+                    kind, title = "data", "資料碟"
+                    got = usage("/srv/surface") if "/srv/surface" in mounts else None
+                    if got:
+                        used, note = got[0] / max(1, sum(got)), f"已用 {size_text(got[0])}，剩 {size_text(got[1])}"
+                out.append((kind, title, size, note, used))
+            gap(total)
+            return total, out
+    except (ValueError, KeyError, TypeError):
+        pass
+    return 0, []
+
+
+def bar_widths(sizes, width, least=16):
+    """照比例分配寬度。太小的至少有 least，多出來的從其他較寬的扣。"""
+    total, small = sum(sizes), set()
+    while True:
+        room, rest = width - least * len(small), total - sum(sizes[i] for i in small)
+        new = {i for i, n in enumerate(sizes) if i not in small and n * room < least * rest}
+        if not new:
+            return [least if i in small else int(n * room / rest) for i, n in enumerate(sizes)]
+        small |= new
+
+
 BROWSER_APP = os.path.expanduser("~/.local/share/phosphor/firefox")
 BROWSER_STATUS = os.path.join(RUN_DIR, "surface-browser-status")   # surface-browser：安裝進度或錯誤
 VOLUME_FILE = os.path.join(RUN_DIR, "surface-volume")              # surface-volume：剛調過的音量
@@ -705,6 +768,18 @@ button.chip.on { color: #4cc38a; }
 button.tile.tall { min-height: 260px; padding: 0 48px; }
 button.tile.small { min-height: 136px; }
 .item { min-height: 120px; padding: 0 36px; border-radius: 24px; background: #181e25; }
+.part, .part .used { min-height: 88px; border-radius: 12px; }
+.mark { min-width: 28px; min-height: 28px; border-radius: 8px; }
+.legend .name { font-size: 36px; }
+.legend .note { font-size: 30px; color: #9aa7b4; }
+.boot { background: #7f8b98; }
+.system { background: #2a4a80; }
+.system .used, .mark.system { background: #4d8df5; }
+.spare { background: #3c4856; }
+.data { background: #5a4a24; }
+.data .used, .mark.data { background: #f2b84b; }
+.other { background: #8a5a9e; }
+.free { background: #1b222a; box-shadow: inset 0 0 0 2px #333e4a; }
 .item .name { font-size: 40px; }
 .item .note { font-size: 32px; color: #9aa7b4; }
 .bar { background: #181e25; border-radius: 28px; padding: 24px 24px 24px 40px; }
@@ -1665,18 +1740,68 @@ def main():
         def disk_page(self):
             area = box(gap=28, margin_top=24)
             state = label("正在檢查硬碟…", "state", wrap=True, xalign=0)
+            chart = box(gap=24, margin_bottom=12)
+            area.append(chart)
             area.append(state)
             self.page("硬碟", area)
             alive = lambda: bool(area.get_root())
+            shown = [None]
+
+            def draw(result):
+                """整個硬碟的空間分佈：一條照比例的長條，下面是每一段的名稱和大小。"""
+                got = disk_map(result[1]) if result[0] else (0, [])
+                if not alive() or got == shown[0]:
+                    return
+                shown[0] = got
+                while chart.get_first_child():
+                    chart.remove(chart.get_first_child())
+                total, parts = got
+                if not parts:
+                    return
+                bar, legend = box(False, gap=6), box(False, gap=28, homogeneous=True)
+                legend.add_css_class("legend")
+                width = 2736 - 2 * 112 - 6 * (len(parts) - 1)
+                for (kind, name, _, note, used), w in zip(parts, bar_widths([p[2] for p in parts], width)):
+                    part = box(False, gap=0)
+                    part.add_css_class("part")
+                    part.add_css_class(kind)
+                    part.set_size_request(w, -1)
+                    if used:
+                        fill = box(gap=0)
+                        fill.add_css_class("used")
+                        fill.set_size_request(max(4, int(w * min(1, used))), -1)
+                        part.append(fill)
+                    bar.append(part)
+                    mark = box(gap=0, valign=Gtk.Align.CENTER)
+                    mark.add_css_class("mark")
+                    mark.add_css_class(kind)
+                    head = box(False, gap=16)
+                    head.append(mark)
+                    head.append(label(name, "name", xalign=0, ellipsize=Pango.EllipsizeMode.END))
+                    cell = box(gap=2)
+                    cell.append(head)
+                    cell.append(label(note, "note", xalign=0, ellipsize=Pango.EllipsizeMode.END))
+                    legend.append(cell)
+                chart.append(label(f"整個硬碟　{files.size_text(total)}", "state", xalign=0))
+                chart.append(bar)
+                chart.append(legend)
+
+            def measure():
+                """每 5 秒重算一次；剛建立資料碟時也會呼叫。"""
+                if alive():
+                    self.background(lambda: run(LSBLK), draw)
+                return alive()
+            measure()
+            GLib.timeout_add_seconds(5, measure)
 
             def ready():
                 """資料碟可以用了：列出連線方法。"""
                 area.remove(state)
+                measure()
                 cells = {}
                 for key_id, name, text in (
                         ("path", "位置", f"\\\\{DISK_NAME}\\Surface"), ("ip", "找不到時改用", "正在確認…"),
-                        ("user", "使用者名稱", "display"), ("password", "密碼", read_line(DISK_PASSWORD)),
-                        ("space", "空間", disk_state(read_line(DISK_STATUS))[2])):
+                        ("user", "使用者名稱", "display"), ("password", "密碼", read_line(DISK_PASSWORD))):
                     card = box(False, gap=28)
                     card.add_css_class("item")
                     card.append(label(name, "note", xalign=0, width_chars=14))
@@ -1692,12 +1817,6 @@ def main():
                     if alive():
                         cells["ip"].set_label(f"\\\\{address}\\Surface" if address else "找不到主電腦，請先開機")
                 self.background(lambda: own_address(host), found)
-
-                def refresh():
-                    if alive():
-                        cells["space"].set_label(disk_state(read_line(DISK_STATUS))[2])
-                    return alive()
-                GLib.timeout_add_seconds(5, refresh)
 
             def wait(left):
                 """等分享服務啟動。"""
