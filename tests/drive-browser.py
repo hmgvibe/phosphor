@@ -144,12 +144,15 @@ tap("ok")
 reach("COPIED", 90)
 time.sleep(1)
 shot("folder")
-click(190, 126, 2)        # 返回，再按安全退出
+hmp("system_powerdown", 2)   # 電源鍵回主畫面，再進檔案頁安全退出
+click(2445, 141, 2)
+click(1368, 650, 4)
 click(2467, 126, 2)
 reach("EJECTED", 60)
 time.sleep(3)
 shot("ejected")
-click(190, 126, 2)
+hmp("system_powerdown", 2)
+click(2445, 141, 2)
 click(2215, 650, 1)       # 終端機
 reach("TERMINAL", 60)
 for ch in "touch":

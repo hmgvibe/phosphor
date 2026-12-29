@@ -998,6 +998,13 @@ def main():
             self.win.fullscreen()
             self.set_motion(read_line(MOTION_FILE) != "off")
             self.home()
+            # 先向 Sway 登記會輸入文字，再顯示視窗。GTK 原本等到第一個輸入框才登記，那時視窗早就有焦點，
+            # Sway 不會再通知，懸浮鍵盤就不會出現
+            context = Gtk.IMMulticontext()
+            context.set_client_widget(self.win)
+            context.focus_in()
+            context.focus_out()
+            Gdk.Display.get_default().sync()
             self.win.present()
             if read_line(SHARE_FILE) == "on":
                 self.background(lambda: run(["systemctl", "--user", "start", "surface-camera-share.service"]), lambda _: None)

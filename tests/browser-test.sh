@@ -118,11 +118,12 @@ echo STICK
 until_ok folder 60 test -d $K/ab
 until_ok name_keyboard_ended 10 sh -c '! pgrep -u display -f surface-keyboard'
 as python3 - <<'PY'
-import sys
+import os, sys
 sys.path.insert(0, "/usr/local/share/surface"); sys.dont_write_bytecode = True
 import files
 usb, home = files.MEDIA + "/PHOTOS", "/home/display/Downloads"
 print("places=%s" % files.places("/home/display"))
+os.makedirs(usb + "/ab", exist_ok=True)
 files.Transfer([usb + "/照片說明.txt"], home, False).run()
 files.rename(home + "/照片說明.txt", "新名稱.txt")
 files.Transfer([home + "/新名稱.txt"], usb + "/ab", True).run()
