@@ -59,6 +59,24 @@ def click(x, y, wait=.35):
     time.sleep(wait)
 
 
+touches = [0]
+
+
+def touch(x, y, wait=.35):
+    """用手指點一下，和 Surface 上的操作一樣。"""
+    touches[0] += 1
+    kind = lambda what, axis="x", value=0, track=touches[0]: {"type": "mtt", "data": {
+        "type": what, "slot": 0, "tracking-id": track, "axis": axis, "value": value}}
+    ask(execute="input-send-event", arguments={"events": [
+        kind("begin"), kind("data", "x", int(x * 32767 / WIDTH)), kind("data", "y", int(y * 32767 / HEIGHT))]})
+    time.sleep(.08)
+    ask(execute="input-send-event", arguments={"events": [kind("end", track=-1)]})
+    time.sleep(.08 + wait)
+
+
+press = [click]     # 目前用滑鼠還是手指
+
+
 def reach(text, limit):
     for _ in range(limit * 2):
         try:
@@ -77,8 +95,8 @@ def tap(name):
     x0, y0 = kb.read_place("", WIDTH, HEIGHT)
     cell = (kb.WIDTH - 2 * kb.PAD - 19 * kb.GAP) / 20 + kb.GAP
     col, row, width = next(k[1:] for k in kb.key_layout(True) if k[0] == name)
-    click(x0 + kb.PAD + (col + width / 2) * cell - kb.GAP / 2,
-          y0 + kb.PAD + kb.HEAD + kb.GAP + row * (kb.KEY + kb.GAP) + kb.KEY / 2)
+    press[0](x0 + kb.PAD + (col + width / 2) * cell - kb.GAP / 2,
+             y0 + kb.PAD + kb.HEAD + kb.GAP + row * (kb.KEY + kb.GAP) + kb.KEY / 2)
 
 
 reach("READY", 150)
@@ -122,18 +140,19 @@ reach("outside=", 40)
 shot("outside")
 reach("FILES", 90)
 time.sleep(1)
-click(2445, 141, 2)       # 菜單
-click(1368, 650, 2)       # 檔案
+press[0] = touch          # 從這裡開始都用手指
+touch(2445, 141, 2)       # 菜單
+touch(1368, 650, 2)       # 檔案
 shot("files")
 hmp("device_add usb-storage,drive=stick,id=stick")   # 插上隨身碟
 reach("STICK", 60)
 time.sleep(4)
 shot("stick")
-click(1368, 465, 2)       # 第二個位置：隨身碟
-click(1368, 268, 1)       # 第一個檔案
+touch(1368, 465, 2)       # 第二個位置：隨身碟
+touch(1368, 268, 1)       # 第一個檔案
 shot("picked")
-click(1368, 268, 1)
-click(2516, 126, 3)       # 新資料夾
+touch(1368, 268, 1)
+touch(2516, 126, 3)       # 新資料夾
 shot("name")
 tap("lang")               # 前面最後用的是英文，換回中文再換回來，確認兩種都行
 tap("lang")
@@ -145,28 +164,16 @@ reach("COPIED", 90)
 time.sleep(1)
 shot("folder")
 hmp("system_powerdown", 2)   # 電源鍵回主畫面，再進檔案頁安全退出
-click(2445, 141, 2)
-click(1368, 650, 4)
-click(2467, 126, 2)
+touch(2445, 141, 2)
+touch(1368, 650, 4)
+touch(2467, 126, 2)
 reach("EJECTED", 60)
 time.sleep(3)
 shot("ejected")
 hmp("system_powerdown", 3)
-click(2445, 141, .7)      # 菜單。選單頁的這個位置沒有按鈕，多點一下沒有影響
-shot("repro1")
-click(2445, 141, .7)
-shot("repro2")
-hmp("system_powerdown", 8)
-hmp("system_powerdown", 2)
-click(2445, 141, .7)
-shot("idle")
-hmp("system_powerdown", 8)
-click(2445, 141, .7)
-shot("hidden")
-hmp("system_powerdown", 2)
-click(2445, 141, .7)
-click(2445, 141, .7)
-click(2215, 650, 1)       # 終端機
+touch(2445, 141, 2)       # 菜單
+shot("menu2")
+touch(2215, 650, 1)       # 終端機
 shot("opening")
 reach("TERMINAL", 60)
 for ch in "touch":

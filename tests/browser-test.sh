@@ -136,8 +136,7 @@ echo EJECTED
 # 終端機：用懸浮鍵盤輸入指令；電源鍵只收起畫面，再打開會接回原本的工作
 terminal() { tree | grep -q '"app_id": "foot"'; }
 no_terminal() { ! terminal; }
-until_ok terminal 90 terminal
-terminal || { as surface-session terminal > /var/tmp/terminal0.log 2>&1 & sleep 6; echo terminal_forced; }
+until_ok terminal 60 terminal
 until_ok terminal_keyboard 10 pgrep -u display -f 'surface-keyboard terminal'
 sleep 3; echo TERMINAL
 until_ok terminal_typed 40 test -e /home/display/Downloads/xy
@@ -176,7 +175,7 @@ qemu-system-x86_64 -machine q35,accel=$accel -cpu max -smp 4 -m 4096 -display no
   -drive if=pflash,format=raw,file="$W/vars.fd" \
   -device qemu-xhci -drive if=none,id=usb,format=raw,file="$W/usb.img" -device usb-storage,drive=usb,bootindex=1 \
   -drive if=none,id=stick,format=raw,file="$W/stick.img" \
-  -device usb-tablet -audiodev none,id=snd -device ich9-intel-hda -device hda-output,audiodev=snd \
+  -device usb-tablet -device virtio-multitouch-pci -audiodev none,id=snd -device ich9-intel-hda -device hda-output,audiodev=snd \
   -vga none -device virtio-vga,edid=on,xres=2736,yres=1824 -nic user -serial file:"$LOG" \
   -monitor unix:"$W/mon",server,nowait -qmp unix:"$W/qmp",server,nowait \
   -smbios "type=11,value=io.systemd.credential.binary:systemd.extra-unit.check.service=$unit" \
