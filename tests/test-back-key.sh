@@ -45,6 +45,14 @@ back; expect "主畫面再按不會出錯" "start-cli 1824x1216,exit,start-gui,e
 back; expect "第一下回到清單" "start-gui,gui-list"
 back; expect "第二下回到主畫面" "start-gui,gui-list,exit,front"
 
+# 瀏覽器開著時電源鍵只關閉瀏覽器；它已經不在時不能擋住電源鍵
+printf '#!/bin/sh\necho "browser $1" >> "$T/log"\n' > "$T/surface-browser"; chmod +x "$T/surface-browser"
+sleep 60 & RUNPID=$!
+mkdir "$T/run"; echo "$RUNPID" > "$T/run/surface-browser"
+: > "$T/log"; XDG_RUNTIME_DIR=$T/run back; expect "瀏覽器開著時關閉瀏覽器" "browser close"
+kill "$RUNPID"; wait "$RUNPID" 2>/dev/null || true
+: > "$T/log"; XDG_RUNTIME_DIR=$T/run back; expect "瀏覽器已經不在時回到主畫面" "front"
+
 [ -e "$T/surface-manual" ] || { echo "失敗：按電源鍵離開要留下記號"; exit 1; }
 rm "$T/surface-manual"; : > "$T/log"; bash "$S" stream wifi & expect "再開始串流" "start-cli 1824x1216"
 bash "$S" stop; SKIP=^front$; expect "程式收掉串流時不會打開 Moonlight" "start-cli 1824x1216,term"

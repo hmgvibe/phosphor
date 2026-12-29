@@ -1,0 +1,17 @@
+#!/bin/sh
+# 音量鍵：surface-volume up | down
+# 瀏覽器開著時調 Surface 的音量；其他時候調亮度，因為串流的聲音只從主電腦出。
+set -eu
+RUN="${XDG_RUNTIME_DIR:-/tmp}"
+pid=$(cat "$RUN/surface-browser" 2>/dev/null) || pid=
+# 熄屏時先讓螢幕亮起來，和調亮度時一樣
+if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || [ -e "$RUN/surface-screen-off" ]; then exec surface-brightness "$@"; fi
+case "${1:-}" in
+  up) step=5%+ ;;
+  down) step=5%- ;;
+  *) sed -n '2p' "$0"; exit 2 ;;
+esac
+wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ "$step"
+wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk '{printf "%d\n", $2 * 100 + .5}' > "$RUN/surface-volume.new"
+mv -f "$RUN/surface-volume.new" "$RUN/surface-volume"
+pkill -USR2 -x surface-ui 2>/dev/null || true   # 主畫面會顯示目前音量

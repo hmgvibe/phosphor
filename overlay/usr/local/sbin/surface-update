@@ -9,6 +9,7 @@ import hashlib, json, os, re, shutil, subprocess, sys, time, urllib.error, urlli
 
 RUN = "/run/surface-update"
 STATE = "/var/lib/surface"
+DATA = "/srv/surface"    # 有資料碟時，更新檔先放在那裡（不在分享的資料夾內），系統區才放得下瀏覽器
 VERSION_FILE = "/etc/phosphor-version"
 SOURCE_FILE = "/etc/phosphor-update"
 PREFERENCE = "/home/display/.config/surface-display/update"
@@ -85,6 +86,10 @@ def latest(base):
 
 def streaming():
     return subprocess.run(["pgrep", "-x", "moonlight"], capture_output=True).returncode == 0
+
+
+def folder():
+    return (DATA if os.path.ismount(DATA) else STATE) + "/update"
 
 
 def download(info, folder, wait, show):
@@ -168,7 +173,7 @@ def update(manual):
     def wait():
         while not manual and streaming():
             time.sleep(60)
-    path = download(info, STATE + "/update", wait, lambda p: status("downloading", version, p))
+    path = download(info, folder(), wait, lambda p: status("downloading", version, p))
     wait()
     status("preparing", version)
     remove(STATE + "/update-ready")

@@ -38,7 +38,7 @@ nftables
 # 把內建硬碟的空白空間分享給主電腦
 ksmbd-tools
 systemd-timesyncd
-# 畫面（聲音只從主電腦出，所以不裝音效套件）
+# 畫面
 sway
 xwayland
 libgl1-mesa-dri
@@ -65,5 +65,25 @@ gir1.2-gstreamer-1.0
 gir1.2-gst-plugins-base-1.0
 cabextract
 gstreamer1.0-plugins-ugly   # H.264 編碼，傳到主電腦用
+# 聲音：只給瀏覽器用，串流的聲音仍然只從主電腦出
+pipewire
+pipewire-pulse
+wireplumber
+alsa-ucm-conf
+# 瀏覽器：Firefox 由使用者自己選擇安裝，這裡只有它需要的共用元件
+libgtk-3-0t64
+libasound2t64
+libx11-xcb1
+libxcomposite1
+libxdamage1
+libxrandr2
+libxcb-shm0
+libavcodec61   # 播放 H.264 影片
+# 懸浮鍵盤的拼音輸入
+librime1t64
+rime-data-luna-pinyin
+rime-prelude
+rime-essay
+python3-gi-cairo
 # 散熱
 thermald

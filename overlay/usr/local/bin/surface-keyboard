@@ -1,0 +1,707 @@
+#!/usr/bin/python3
+"""懸浮觸控鍵盤：瀏覽器開著時執行，碰到輸入欄位就出現，可以拖到任何位置。
+英文、數字和快捷鍵當成一般鍵盤送出；中文用拼音（librime），選字後直接送進輸入欄位。
+由 surface-browser 啟動和結束。沒有裝 librime 時仍然可以輸入英文。"""
+import ctypes
+import importlib.machinery
+import importlib.util
+import os
+import signal
+import socket
+import struct
+import sys
+import time
+
+
+def load_ui():
+    """沿用主畫面的設定檔讀寫。"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "surface-ui")
+    loader = importlib.machinery.SourceFileLoader("surface_ui", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("surface_ui", loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(mod)
+    return mod
+
+
+ui = load_ui()
+PLACE_FILE = os.path.join(ui.CONF, "keyboard")            # 上次放的位置：x y
+SIMPLIFIED_FILE = os.path.join(ui.CONF, "keyboard-simplified")  # 內容是 on 時輸出簡體
+CHINESE_FILE = os.path.join(ui.CONF, "keyboard-chinese")  # 內容是 off 時一開始是英文
+RIME_USER = os.path.join(ui.CONF, "rime")                 # 選字習慣，只存在這台 Surface
+RIME_SHARED = "/usr/share/rime-data"
+RIME_BUILT = "/usr/local/share/surface/rime"              # 建置映像時先編譯好，第一次使用才不用等
+
+# ---- 按鍵 ----
+# Linux 的按鍵編號。每列從左到右；大寫和上排符號要加 Shift
+ROWS = [(2, "1234567890-=", "!@#$%^&*()_+"), (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+        (30, "asdfghjkl;'`", 'ASDFGHJKL:"~'), (43, "\\zxcvbnm,./", "|ZXCVBNM<>?")]
+CODES = {" ": (57, False)}
+for _start, _plain, _shifted in ROWS:
+    for _i, _pair in enumerate(zip(_plain, _shifted)):
+        CODES[_pair[0]], CODES[_pair[1]] = (_start + _i, False), (_start + _i, True)
+NAMED = {"delete": 14, "ok": 28, "left": 105, "right": 106, "up": 103, "down": 108, "tab": 15, "escape": 1}
+SHIFT, CONTROL = 1, 4
+KEYMAP = ('xkb_keymap { xkb_keycodes { include "evdev+aliases(qwerty)" }; xkb_types { include "complete" }; '
+          'xkb_compat { include "complete" }; xkb_symbols { include "pc+us+inet(evdev)" }; };').encode() + b"\0"
+SHORTCUTS = [("全選", "a"), ("剪下", "x"), ("複製", "c"), ("貼上", "v"), ("復原", "z")]
+
+LETTERS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
+SYMBOLS = ["1234567890", "!@#$%^&*()", "_+=[]{}\\|/", ";:'\"<>?`~"]
+
+
+def key_layout(letters):
+    """回傳 [(字元或功能, 欄, 列, 寬)]，整個鍵盤寬 20 格。"""
+    keys = []
+    for row, chars in enumerate(LETTERS if letters else SYMBOLS):
+        col = (3 if letters else 0) if row == 3 else 10 - len(chars)
+        keys += [(ch, col + 2 * i, row, 2) for i, ch in enumerate(chars)]
+    if letters:
+        keys += [("shift", 0, 3, 3), ("delete", 17, 3, 3)]
+        last = [("page", 3), ("lang", 2), (",", 2), ("space", 7), (".", 2), ("ok", 4)]
+    else:
+        keys += [("delete", 18, 3, 2)]
+        last = [("page", 3), ("left", 2), ("right", 2), ("space", 3), ("up", 2), ("down", 2), ("-", 2), ("ok", 4)]
+    col = 0
+    for name, width in last:
+        keys.append((name, col, 4, width))
+        col += width
+    return keys
+
+
+# ---- 送出文字：Wayland 的 input-method-v2（中文）和 virtual-keyboard-v1（按鍵）----
+def pack_string(text):
+    data = text.encode() + b"\0"
+    return struct.pack("=I", len(data)) + data + bytes(-len(data) % 4)
+
+
+class Wayland:
+    """只實作需要的幾個訊息。on_focus(是否在輸入欄位, 是不是只適合英文的欄位)。"""
+    PLAIN = {1, 2, 3, 4, 5, 6, 8, 9}   # 欄位的用途：英數、數字、電話、網址、信箱、密碼
+
+    def __init__(self, sock, on_focus=lambda active, plain: None):
+        self.sock, self.on_focus = sock, on_focus
+        self.last, self.data = 1, b""
+        self.found, self.handlers = {}, {}
+        self.active = self.coming = self.changed = False
+        self.purpose = 0
+        self.serial = 0
+        self.closed = False
+        self.handlers[1] = self.display_event
+        self.registry = self.new(self.registry_event)
+        self.send(1, 1, self.registry)
+        self.sync()
+        seat = self.bind("wl_seat")
+        manager, keyboards = self.bind("zwp_input_method_manager_v2"), self.bind("zwp_virtual_keyboard_manager_v1")
+        self.method = self.new(self.method_event)
+        self.send(manager, 0, seat, self.method)
+        self.keyboard = self.new()
+        self.send(keyboards, 0, seat, self.keyboard)
+        fd = os.memfd_create("keymap")
+        os.write(fd, KEYMAP)
+        self.send(self.keyboard, 0, 1, len(KEYMAP), fds=[fd])
+        os.close(fd)
+        self.sync()
+
+    def new(self, handler=lambda op, data: None):
+        self.last += 1
+        self.handlers[self.last] = handler
+        return self.last
+
+    def send(self, target, op, *args, fds=()):
+        body = b"".join(pack_string(a) if isinstance(a, str) else struct.pack("=I", a) for a in args)
+        data = struct.pack("=II", target, (len(body) + 8) << 16 | op) + body
+        if fds:
+            socket.send_fds(self.sock, [data], list(fds))
+        else:
+            self.sock.sendall(data)
+
+    def bind(self, interface):
+        if interface not in self.found:
+            raise OSError(f"Sway 沒有提供 {interface}")
+        target = self.new()
+        self.send(self.registry, 0, self.found[interface], interface, 1, target)
+        return target
+
+    def sync(self):
+        done = []
+        self.send(1, 0, self.new(lambda op, data: done.append(1)))
+        while not done:
+            self.read()
+
+    def read(self):
+        """讀一次並處理收到的訊息。"""
+        got = self.sock.recv(65536)
+        if not got:
+            self.closed = True
+            raise OSError("和 Sway 的連線中斷")
+        self.data += got
+        while len(self.data) >= 8:
+            target, word = struct.unpack_from("=II", self.data)
+            size = word >> 16
+            if size < 8:
+                raise OSError("收到不正確的訊息")
+            if len(self.data) < size:
+                break
+            body, self.data = self.data[8:size], self.data[size:]
+            self.handlers.get(target, lambda op, data: None)(word & 0xffff, body)
+
+    def display_event(self, op, data):
+        if op == 0:
+            target, code, size = struct.unpack_from("=III", data)
+            raise OSError(f"Sway 拒絕要求：{target} {code} {data[12:11 + size].decode(errors='replace')}")
+        if op == 1:
+            self.handlers.pop(struct.unpack("=I", data)[0], None)
+
+    def registry_event(self, op, data):
+        if op == 0:
+            name, size = struct.unpack_from("=II", data)
+            self.found.setdefault(data[8:7 + size].decode(), name)
+
+    def method_event(self, op, data):
+        if op == 0:
+            self.coming, self.changed, self.purpose = True, True, 0
+        elif op == 1:
+            self.coming, self.changed = False, True
+        elif op == 4:
+            self.purpose = struct.unpack_from("=II", data)[1]
+        elif op == 5:        # done：前面的變化現在生效
+            self.serial += 1
+            if self.changed:     # 打字時也會一直收到 done，只有進出欄位才通知
+                self.active, self.changed = self.coming, False
+                self.on_focus(self.active, self.purpose in self.PLAIN)
+        elif op == 6:
+            raise OSError("已經有另一個輸入法")
+
+    def commit(self, text):
+        """把文字送進目前的輸入欄位。"""
+        if self.active and text:
+            self.send(self.method, 0, text)
+            self.send(self.method, 3, self.serial)
+
+    def press(self, code, modifiers=0):
+        now = int(time.monotonic() * 1000) & 0xffffffff
+        if modifiers:
+            self.send(self.keyboard, 2, modifiers, 0, 0, 0)
+        self.send(self.keyboard, 1, now, code, 1)
+        self.send(self.keyboard, 1, now, code, 0)
+        if modifiers:
+            self.send(self.keyboard, 2, 0, 0, 0, 0)
+
+    def type(self, name):
+        """按一個字元鍵或功能鍵。"""
+        if name in NAMED:
+            self.press(NAMED[name])
+        elif name in CODES:
+            code, shift = CODES[name]
+            self.press(code, SHIFT if shift else 0)
+
+    def shortcut(self, letter):
+        self.press(CODES[letter][0], CONTROL)
+
+
+def connect(on_focus):
+    path = os.path.join(ui.RUN_DIR, os.environ.get("WAYLAND_DISPLAY", "wayland-1"))   # 絕對路徑時 join 會直接用它
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(path)
+    return Wayland(sock, on_focus)
+
+
+# ---- 拼音 ----
+class Traits(ctypes.Structure):
+    _fields_ = [("data_size", ctypes.c_int)] + [(n, ctypes.c_char_p) for n in (
+        "shared_data_dir", "user_data_dir", "distribution_name", "distribution_code_name", "distribution_version",
+        "app_name")] + [("modules", ctypes.c_void_p), ("min_log_level", ctypes.c_int)] + [(n, ctypes.c_char_p) for n in (
+            "log_dir", "prebuilt_data_dir", "staging_dir")]
+
+
+class Candidate(ctypes.Structure):
+    _fields_ = [("text", ctypes.c_char_p), ("comment", ctypes.c_char_p), ("reserved", ctypes.c_void_p)]
+
+
+class Context(ctypes.Structure):
+    _fields_ = [("data_size", ctypes.c_int),
+                ("length", ctypes.c_int), ("cursor_pos", ctypes.c_int), ("sel_start", ctypes.c_int),
+                ("sel_end", ctypes.c_int), ("preedit", ctypes.c_char_p),
+                ("page_size", ctypes.c_int), ("page_no", ctypes.c_int), ("is_last_page", ctypes.c_int),
+                ("highlighted", ctypes.c_int), ("num_candidates", ctypes.c_int),
+                ("candidates", ctypes.POINTER(Candidate)), ("select_keys", ctypes.c_char_p),
+                ("commit_text_preview", ctypes.c_char_p), ("select_labels", ctypes.c_void_p)]
+
+
+class Commit(ctypes.Structure):
+    _fields_ = [("data_size", ctypes.c_int), ("text", ctypes.c_char_p)]
+
+
+def sized(kind):
+    """librime 的結構要先填大小（不含這個欄位本身）。"""
+    value = kind()
+    value.data_size = ctypes.sizeof(kind) - ctypes.sizeof(ctypes.c_int)
+    return value
+
+
+class Pinyin:
+    """librime 的介面。函式依序放在一個表裡，數字是 rime_api.h（1.13）裡的順序，之後的版本只會往後加。"""
+    TABLE = {"setup": 1, "initialize": 3, "finalize": 4, "create_session": 14, "process_key": 19, "clear": 21,
+             "get_commit": 22, "free_commit": 23, "get_context": 24, "free_context": 25, "set_option": 28,
+             "select_schema": 35, "choose": 75, "change_page": 98}
+    KEYS = {"delete": 0xff08, "ok": 0xff0d, "space": 0x20}
+
+    def __init__(self, simplified=False, library="librime.so.1", user=RIME_USER, shared=RIME_SHARED, built=RIME_BUILT):
+        lib = ctypes.CDLL(library)
+        lib.rime_get_api.restype = ctypes.c_void_p
+        table = lib.rime_get_api()
+        if ctypes.c_int.from_address(table).value < self.TABLE["change_page"] * 8:
+            raise OSError("librime 的版本太舊")
+        pointer, session, flag = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int
+        kinds = {"setup": (None, pointer), "initialize": (None, pointer), "finalize": (None,),
+                 "create_session": (session,), "process_key": (flag, session, flag, flag), "clear": (None, session),
+                 "get_commit": (flag, session, pointer), "free_commit": (flag, pointer),
+                 "get_context": (flag, session, pointer), "free_context": (flag, pointer),
+                 "set_option": (None, session, ctypes.c_char_p, flag), "select_schema": (flag, session, ctypes.c_char_p),
+                 "choose": (flag, session, ctypes.c_size_t), "change_page": (flag, session, flag)}
+        for name, kind in kinds.items():
+            address = ctypes.c_void_p.from_address(table + self.TABLE[name] * 8).value
+            setattr(self, "_" + name, ctypes.CFUNCTYPE(*kind)(address))
+        os.makedirs(user, mode=0o700, exist_ok=True)
+        t = sized(Traits)
+        t.shared_data_dir, t.user_data_dir = shared.encode(), user.encode()
+        t.prebuilt_data_dir, t.staging_dir = built.encode(), os.path.join(user, "build").encode()
+        t.distribution_name = t.distribution_code_name = b"Phosphor"
+        t.distribution_version, t.app_name = b"1", b"rime.phosphor"
+        t.min_log_level, t.log_dir = 2, b""
+        self.traits = t      # librime 會繼續使用這些字串
+        self._setup(ctypes.byref(t))
+        self._initialize(ctypes.byref(t))
+        self.session = self._create_session()
+        if not self.session or not self._select_schema(self.session, b"luna_pinyin"):
+            raise OSError("拼音詞庫無法載入")
+        self.simplified(simplified)
+        self.preedit, self.words, self.page, self.last_page = "", [], 0, True
+
+    def simplified(self, on):
+        self._set_option(self.session, b"simplification", int(on))
+
+    def update(self):
+        """讀出目前的拼音和候選字，並回傳已經確定的文字。"""
+        text, commit = "", sized(Commit)
+        if self._get_commit(self.session, ctypes.byref(commit)):
+            text = (commit.text or b"").decode()
+            self._free_commit(ctypes.byref(commit))
+        c = sized(Context)
+        self.preedit, self.words, self.page, self.last_page = "", [], 0, True
+        if self._get_context(self.session, ctypes.byref(c)):
+            self.preedit = (c.preedit or b"").decode()
+            self.words = [c.candidates[i].text.decode() for i in range(c.num_candidates)]
+            self.page, self.last_page = c.page_no, bool(c.is_last_page)
+            self._free_context(ctypes.byref(c))
+        return text
+
+    def press(self, name):
+        """回傳 (有沒有用到這個鍵, 確定的文字)。"""
+        code = self.KEYS.get(name) or ord(name)
+        used = bool(self._process_key(self.session, code, 0))
+        return used, self.update()
+
+    def choose(self, index):
+        self._choose(self.session, index)
+        return self.update()
+
+    def turn(self, back):
+        self._change_page(self.session, int(back))
+        return self.update()
+
+    def clear(self):
+        self._clear(self.session)
+        self.update()
+
+    def close(self):
+        self._finalize()     # 存好選字習慣
+
+
+class Typist:
+    """把按鍵變成文字。不碰畫面，所以能直接測試。"""
+
+    def __init__(self, wayland, pinyin, chinese=True):
+        self.out, self.pinyin = wayland, pinyin
+        self.wanted = chinese and pinyin is not None   # 使用者選的語言
+        self.plain = False   # 目前的欄位是網址、密碼等，先用英文
+        self.shift = 0   # 0 小寫、1 只有下一個字大寫、2 鎖定
+
+    @property
+    def chinese(self):
+        return self.wanted and not self.plain
+
+    def press(self, name):
+        if name == "space":
+            char = " "
+        elif len(name) == 1 and name.isalpha() and self.shift:
+            char = name.upper()
+        else:
+            char = name
+        composing = bool(self.pinyin and self.pinyin.preedit)
+        # 大寫字母、數字直接輸入；正在拼音時數字用來選字
+        plain = len(char) == 1 and (char.isupper() or char.isdigit() or char == " ")
+        if self.chinese and (composing or not plain) and (len(char) == 1 or (composing and name in Pinyin.KEYS)):
+            used, text = self.pinyin.press(name if name in Pinyin.KEYS else char)
+            self.out.commit(text)
+            if used:
+                self.release()
+                return
+        self.out.type(char)
+        self.release()
+
+    def release(self):
+        if self.shift == 1:
+            self.shift = 0
+
+    def choose(self, index):
+        self.out.commit(self.pinyin.choose(index))
+
+    def turn(self, back):
+        self.out.commit(self.pinyin.turn(back))
+
+    def clear(self):
+        if self.pinyin and self.pinyin.preedit:
+            self.pinyin.clear()
+
+    def language(self):
+        self.clear()
+        self.wanted, self.plain = self.pinyin is not None and not self.chinese, False
+
+
+WIDTH, KEY, GAP, HEAD, PAD = 1640, 116, 10, 108, 24
+HEIGHT = PAD * 2 + HEAD + GAP + KEY * 5 + GAP * 4
+
+
+def clamp(x, y, width, height):
+    """鍵盤不能跑出螢幕。"""
+    return max(0, min(x, width - WIDTH)), max(0, min(y, height - HEIGHT))
+
+
+def read_place(line, width, height):
+    """上次的位置；沒有或不合理時放在下方中間。"""
+    try:
+        x, y = (int(v) for v in line.split())
+    except ValueError:
+        x, y = (width - WIDTH) // 2, height - HEIGHT - 32
+    return clamp(x, y, width, height)
+
+
+CSS = f"""
+window {{ background: transparent; color: #e8ecf0; font-size: 40px; }}
+.board {{ background: #161b21; border: 2px solid #3d4a57; border-radius: 36px; padding: {PAD - 2}px; }}
+.key {{ min-height: {KEY}px; border-radius: 18px; font-size: 48px; background: #2a323b; }}
+.key.word {{ font-size: 36px; background: #1d242c; }}
+.key.down {{ background: #4a5a6b; }}
+.key.held {{ background: #dfe5ec; color: #101418; }}
+.key.main {{ background: #2f6fde; font-size: 40px; }}
+.key.main.down {{ background: #4d86ea; }}
+.head {{ min-height: {HEAD}px; }}
+.grip {{ color: #6b7885; font-size: 34px; padding: 0 28px 0 12px; }}
+.pinyin {{ color: #9aa7b4; font-size: 32px; padding: 0 20px 0 12px; }}
+.chip {{ min-height: 88px; padding: 0 26px; border-radius: 44px; background: #232a32; font-size: 32px; color: #e8ecf0; }}
+.chip.down {{ background: #4a5a6b; }}
+.chip.word {{ background: transparent; font-size: 46px; padding: 0 24px; }}
+.chip.word.first {{ background: #1c2c47; }}
+.open {{ min-width: 132px; min-height: 132px; border-radius: 66px; background: #2f6fde; font-size: 52px; }}
+.open.down {{ background: #4d86ea; }}
+@keyframes rise {{ from {{ opacity: 0; transform: translateY(40px); }} to {{ opacity: 1; transform: translateY(0); }} }}
+.board, .open {{ animation: rise 200ms cubic-bezier(0.2, 0, 0, 1); }}
+"""
+
+
+def main():
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    os.environ.setdefault("GTK_A11Y", "none")
+    os.environ["GTK_IM_MODULE"] = "gtk-im-context-simple"   # 鍵盤自己不需要輸入法
+    ctypes.CDLL("libgtk4-layer-shell.so.0")   # 一定要比 GTK 先載入
+    import cairo
+    import gi
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, GLib, Gtk, Pango
+    from gi.repository import Gtk4LayerShell as Layer
+    Gtk.init()
+
+    try:
+        pinyin = Pinyin(ui.read_line(SIMPLIFIED_FILE) == "on")
+    except (OSError, AttributeError) as e:
+        print("中文輸入無法使用：", e, file=sys.stderr, flush=True)
+        pinyin = None
+
+    def label(text, *css, **kw):
+        w = Gtk.Label(label=text, **kw)
+        for c in css:
+            w.add_css_class(c)
+        return w
+
+    def touchable(w, action, repeat=False, on_release=False):
+        """一碰到就反應；會重建畫面的按鍵才等放開。"""
+        timer = [0]
+
+        def again():
+            action()
+            timer[0] = GLib.timeout_add(60, again)
+            return False
+
+        def down(*_):
+            w.add_css_class("down")
+            if not on_release:
+                action()
+            if repeat and not timer[0]:
+                timer[0] = GLib.timeout_add(450, again)
+
+        def up(*_):
+            w.remove_css_class("down")
+            if timer[0]:
+                GLib.source_remove(timer[0])
+                timer[0] = 0
+
+        def end(*_):
+            pressed = w.has_css_class("down")
+            up()
+            if on_release and pressed:
+                action()
+        touch = Gtk.GestureDrag()
+        touch.connect("drag-begin", down)
+        touch.connect("cancel", up)
+        touch.connect("drag-end", end)
+        w.connect("unmap", up)
+        w.add_controller(touch)
+        return w
+
+    class Board:
+        def __init__(self):
+            self.letters = True
+            self.folded = False      # 使用者按了「收起」：只留一個小按鈕，按了才再打開
+            self.hiding = 0
+            self.typist = None
+            self.size = (2736, 1824)
+            css = Gtk.CssProvider()
+            css.load_from_data(CSS, -1)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            Gtk.Settings.get_default().set_property("gtk-enable-animations", ui.read_line(ui.MOTION_FILE) != "off")
+            # 視窗透明而且蓋滿螢幕，但只有鍵盤的範圍會接收觸控，其他地方照常點到瀏覽器
+            self.win = w = Gtk.Window(title="Phosphor 鍵盤")
+            Layer.init_for_window(w)
+            Layer.set_namespace(w, "phosphor-keyboard")
+            Layer.set_layer(w, Layer.Layer.OVERLAY)
+            Layer.set_keyboard_mode(w, Layer.KeyboardMode.NONE)
+            Layer.set_exclusive_zone(w, -1)
+            for edge in (Layer.Edge.LEFT, Layer.Edge.RIGHT, Layer.Edge.TOP, Layer.Edge.BOTTOM):
+                Layer.set_anchor(w, edge, True)
+            monitor = Gdk.Display.get_default().get_monitors().get_item(0)
+            if monitor:
+                self.size = (monitor.get_geometry().width, monitor.get_geometry().height)
+            self.fixed = Gtk.Fixed()
+            w.set_child(self.fixed)
+            w.connect("realize", lambda *_: w.get_surface().connect("layout", lambda *_: self.region()))
+            self.board = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=GAP)
+            self.board.add_css_class("board")
+            self.board.set_size_request(WIDTH, HEIGHT)
+            self.head = Gtk.Box(spacing=12)
+            self.head.add_css_class("head")
+            self.keys = Gtk.Grid(column_homogeneous=True, column_spacing=GAP, row_spacing=GAP)
+            self.board.append(self.head)
+            self.board.append(self.keys)
+            self.open = touchable(label("鍵盤", "open"), self.unfold, on_release=True)
+            self.open.set_visible(False)
+            self.place = read_place(ui.read_line(PLACE_FILE), *self.size)
+            self.fixed.put(self.board, *self.place)
+            self.fixed.put(self.open, self.size[0] - 132 - 48, self.size[1] - 132 - 48)
+            # 拖曳：手勢放在不會動的底層，座標才不會跟著鍵盤跑
+            drag = Gtk.GestureDrag()
+            drag.connect("drag-begin", self.drag_begin)
+            drag.connect("drag-update", self.drag_move)
+            drag.connect("drag-end", self.drag_end)
+            self.fixed.add_controller(drag)
+            self.origin = None
+
+        def region(self):
+            """只有看得到的部分接收觸控。"""
+            surface = self.win.get_surface()
+            if not surface:
+                return
+            if self.folded:
+                area = (self.size[0] - 180, self.size[1] - 180, 132, 132)
+            else:
+                area = (*self.place, WIDTH, HEIGHT)
+            surface.set_input_region(cairo.Region(cairo.RectangleInt(*(int(v) for v in area))))
+
+        def drag_begin(self, gesture, x, y):
+            w = self.fixed.pick(x, y, Gtk.PickFlags.DEFAULT)
+            while w and w is not self.head and not w.has_css_class("chip"):
+                w = w.get_parent()
+            if w is self.head:
+                self.origin = self.place
+            else:
+                self.origin = None
+                gesture.set_state(Gtk.EventSequenceState.DENIED)
+
+        def drag_move(self, _, dx, dy):
+            if self.origin:
+                self.place = clamp(int(self.origin[0] + dx), int(self.origin[1] + dy), *self.size)
+                self.fixed.move(self.board, *self.place)
+
+        def drag_end(self, *_):
+            if self.origin:
+                self.origin = None
+                self.region()
+                ui.write_line(PLACE_FILE, "%d %d" % self.place)
+
+        def focus(self, active, plain=False):
+            """進出輸入欄位。換欄位時會先離開再進入，所以等一下才收起。"""
+            if self.hiding:
+                GLib.source_remove(self.hiding)
+                self.hiding = 0
+            if active:
+                before = self.typist.chinese
+                self.typist.clear()
+                self.typist.plain = plain
+                self.draw_head()
+                if self.typist.chinese != before:
+                    self.draw_keys()
+                self.show()
+            else:
+                self.hiding = GLib.timeout_add(250, self.hide)
+
+        def show(self):
+            self.board.set_visible(not self.folded)
+            self.open.set_visible(self.folded)
+            self.win.present()
+            self.region()
+
+        def hide(self):
+            self.hiding = 0
+            self.typist.clear()
+            self.win.set_visible(False)
+            return False
+
+        def fold(self):
+            self.folded = True
+            self.typist.clear()
+            self.show()
+
+        def unfold(self):
+            self.folded = False
+            self.draw_head()
+            self.show()
+
+        def chip(self, text, action, *css, on_release=True):
+            return touchable(label(text, "chip", *css, valign=Gtk.Align.CENTER), action, on_release=on_release)
+
+        def draw_head(self):
+            """沒有在拼音時：拖曳處和快捷鍵；正在拼音時：候選字。"""
+            while self.head.get_first_child():
+                self.head.remove(self.head.get_first_child())
+            p = self.typist.pinyin
+            if p and p.preedit:
+                self.head.append(label(p.preedit, "pinyin", max_width_chars=12, ellipsize=Pango.EllipsizeMode.START))
+                line = Gtk.Box(spacing=4, hexpand=True)
+                for i, word in enumerate(p.words):
+                    line.append(self.chip(word, lambda i=i: self.do(self.typist.choose, i), "word", *(["first"] if i == 0 else [])))
+                scroll = Gtk.ScrolledWindow(child=line, hexpand=True, vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                            hscrollbar_policy=Gtk.PolicyType.EXTERNAL)
+                self.head.append(scroll)
+                for text, back, on in (("‹", True, p.page > 0), ("›", False, not p.last_page)):
+                    turn = self.chip(text, lambda back=back: self.do(self.typist.turn, back))
+                    turn.set_sensitive(on)
+                    turn.set_opacity(1 if on else .3)
+                    self.head.append(turn)
+                return
+            self.head.append(label("⠿　按住這裡移動", "grip", hexpand=True, xalign=0))
+            for text, letter in SHORTCUTS:
+                self.head.append(self.chip(text, lambda letter=letter: self.typist.out.shortcut(letter)))
+            if p:
+                simple = ui.read_line(SIMPLIFIED_FILE) == "on"
+                self.head.append(self.chip("簡" if simple else "繁", self.simplify))
+            self.head.append(self.chip("收起", self.fold))
+
+        def do(self, action, *args):
+            composing = bool(self.typist.pinyin and self.typist.pinyin.preedit)
+            shift = self.typist.shift
+            action(*args)
+            if composing or (self.typist.pinyin and self.typist.pinyin.preedit):
+                self.draw_head()
+            if shift != self.typist.shift:
+                self.draw_shift()
+
+        def simplify(self):
+            on = ui.read_line(SIMPLIFIED_FILE) != "on"
+            ui.write_line(SIMPLIFIED_FILE, "on" if on else "off")
+            self.typist.pinyin.simplified(on)
+            self.draw_head()
+
+        def language(self):
+            self.typist.language()
+            ui.write_line(CHINESE_FILE, "on" if self.typist.wanted else "off")
+            self.draw_head()
+            self.draw_keys()
+
+        def page(self):
+            self.letters = not self.letters
+            self.draw_keys()
+
+        def shift(self):
+            """按一下只對下一個字有效；0.4 秒內連按兩下鎖定。"""
+            t, now = self.typist, time.monotonic()
+            t.shift = 2 if t.shift == 1 and now - self.shifted < .4 else 0 if t.shift else 1
+            self.shifted = now
+            self.draw_shift()
+
+        shifted = 0
+
+        def draw_shift(self):
+            for ch, w in self.caps:
+                if ch == "shift":
+                    (w.add_css_class if self.typist.shift else w.remove_css_class)("held")
+                    w.set_label("鎖定" if self.typist.shift == 2 else "大寫")
+                else:
+                    w.set_label(ch.upper() if self.typist.shift else ch)
+
+        def draw_keys(self):
+            while self.keys.get_first_child():
+                self.keys.remove(self.keys.get_first_child())
+            self.caps = []
+            words = {"shift": "大寫", "delete": "刪除", "page": "符號" if self.letters else "字母",
+                     "lang": "中" if self.typist.chinese else "英", "space": "空格", "ok": "確定",
+                     "left": "◀", "right": "▶", "up": "▲", "down": "▼"}
+            other = {"shift": self.shift, "page": self.page, "lang": self.language}
+            for name, col, row, width in key_layout(self.letters):
+                css = [] if len(name) == 1 else ["main"] if name == "ok" else ["word"]
+                w = touchable(label(words.get(name, name), "key", *css, hexpand=True),
+                              other.get(name) or (lambda name=name: self.do(self.typist.press, name)),
+                              repeat=name in ("delete", "space", "left", "right", "up", "down"),
+                              on_release=name in ("page", "lang"))
+                self.keys.attach(w, col, row, width, 1)
+                if name == "shift" or (len(name) == 1 and name.isalpha()):
+                    self.caps.append((name, w))
+            self.draw_shift()
+
+    loop = GLib.MainLoop()
+    board = Board()
+    wayland = connect(lambda active, plain: board.typist and board.focus(active, plain))
+    board.typist = Typist(wayland, pinyin, ui.read_line(CHINESE_FILE) != "off")
+    board.draw_head()
+    board.draw_keys()
+    if wayland.active:   # 連線時就已經在輸入欄位
+        board.focus(True, wayland.purpose in wayland.PLAIN)
+
+    def readable(*_):
+        try:
+            wayland.read()
+        except OSError as e:
+            print(e, file=sys.stderr, flush=True)
+            loop.quit()
+            return False
+        return True
+    GLib.io_add_watch(wayland.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, readable)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (loop.quit(), False)[1])
+    loop.run()
+    if pinyin:
+        pinyin.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,6 +1,7 @@
 [Unit]
 Description=在背景檢查並準備系統更新
 ConditionPathExists=/etc/phosphor-installed
+After=surface-disk.service
 
 [Service]
 Type=oneshot

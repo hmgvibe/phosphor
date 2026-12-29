@@ -33,6 +33,18 @@ need usr/local/sbin/surface-disk
 need usr/sbin/ksmbd.mountd
 ls "$R"/lib/modules/*surface*/kernel/fs/smb/server/ksmbd.ko* >/dev/null 2>&1 || { echo "  缺 ksmbd 核心模組" >&2; fail=1; }
 need etc/phosphor-version
+# 瀏覽器不預裝，但它需要的共用元件、懸浮鍵盤和聲音要在
+for f in usr/local/bin/surface-browser usr/local/bin/surface-keyboard usr/local/bin/surface-volume \
+  etc/firefox/policies/policies.json usr/bin/wpctl usr/bin/pipewire-pulse \
+  usr/lib/x86_64-linux-gnu/{librime.so.1,libgtk-3.so.0,libasound.so.2,libavcodec.so.61} \
+  usr/local/share/surface/rime/{default.yaml,luna_pinyin.schema.yaml}; do need "$f"; done
+for f in table prism reverse; do
+  [ -e "$R/usr/local/share/surface/rime/luna_pinyin.$f.bin" ] || [ -L "$R/usr/local/share/surface/rime/luna_pinyin.$f.bin" ] ||
+    { echo "  缺拼音詞庫 $f" >&2; fail=1; }
+done
+for f in usr/lib/firefox-esr usr/lib/firefox home/display/.local/share/phosphor; do
+  [ ! -e "$R/$f" ] || { echo "  瀏覽器不應該預裝：$f" >&2; fail=1; }
+done
 # 驅動只能提供未壓縮的 RAW（BG10），不能有壓縮的（pBAA、pGAA、pgAA、pRAA），原因見 build.sh
 isys=$(ls "$R"/lib/modules/*surface*/updates/surface-camera/intel-ipu6-isys.ko)
 if ! grep -qa BG10 "$isys" || grep -qaE 'pBAA|pGAA|pgAA|pRAA' "$isys"; then echo "  鏡頭驅動的影像格式不對" >&2; fail=1; fi

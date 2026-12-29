@@ -1,0 +1,11 @@
+{
+  "policies": {
+    "AppAutoUpdate": true,
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DontCheckDefaultBrowser": true,
+    "OverrideFirstRunPage": "",
+    "OverridePostUpdatePage": "",
+    "UserMessaging": { "SkipOnboarding": true, "FeatureRecommendations": false, "ExtensionRecommendations": false }
+  }
+}

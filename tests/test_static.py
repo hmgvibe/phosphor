@@ -427,6 +427,258 @@ class Update(unittest.TestCase):
             self.assertNotIn("\\$", cfg)
 
 
+class Carry(unittest.TestCase):
+    def test_carry(self):
+        """換版本時帶著設定、瀏覽器和下載的檔案；重做一次時，已經移除的東西不能留下。"""
+        slot = (OVERLAY / "usr/local/sbin/surface-slot").as_posix()
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = pathlib.Path(tmp, "old"), pathlib.Path(tmp, "new")
+            (new / "home/display").mkdir(parents=True)
+            files = ["home/display/.config/surface-display/host", "home/display/.local/share/phosphor/firefox/firefox",
+                     "home/display/.config/phosphor-browser/places.sqlite", "home/display/Downloads/檔案.pdf"]
+            for f in files + ["home/display/.cache/big", "home/display/.local/state/sway.log"]:
+                (old / f).parent.mkdir(parents=True, exist_ok=True)
+                (old / f).write_text("1")
+
+            def run():
+                r = subprocess.run([BASH, slot, "carry", "new", "old"], cwd=tmp, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return sorted(p.relative_to(new).as_posix() for p in new.rglob("*") if p.is_file())
+            self.assertEqual(run(), sorted(files))      # 暫存和紀錄不帶
+            (old / files[0]).write_text("2")
+            shutil.rmtree(old / "home/display/.local/share/phosphor")
+            self.assertEqual(run(), sorted(f for f in files if "phosphor/firefox" not in f))
+            self.assertEqual((new / files[0]).read_text(), "2")
+
+
+class Browser(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+        self.m = m = load_ui("surface-browser")
+        m.BASE, m.APP = str(self.dir / "base"), str(self.dir / "base/firefox")
+        m.PROFILE, m.CACHE = str(self.dir / "profile"), str(self.dir / "cache")
+        m.STATUS, m.PID, m.CLOSING = (str(self.dir / n) for n in ("status", "pid", "closing"))
+        m.NEED, m.HOME, m.SHARED = 0, str(self.dir), str(self.dir / "srv/files")
+        self.ui = load_ui()
+
+    def package(self, name="firefox/firefox"):
+        f = io.BytesIO()
+        with tarfile.open(fileobj=f, mode="w:xz") as t:
+            for n, data in ((name, b"#!/bin/sh"), ("firefox/application.ini", b"[App]\nName=Firefox\nVersion=153.9.0\n")):
+                info = tarfile.TarInfo(n)
+                info.size, info.mode = len(data), 0o755
+                t.addfile(info, io.BytesIO(data))
+        return f.getvalue()
+
+    def web(self, data, digest=None, version="153.9.0esr"):
+        asked = []
+
+        def fetch(url):
+            asked.append(url)
+            body = json.dumps({"FIREFOX_ESR": version}).encode() if url.endswith(".json") else data
+            if url.endswith("SHA256SUMS"):
+                name = f"linux-x86_64/zh-TW/firefox-{version}.tar.xz"
+                body = f"{'0' * 64}  {name}.asc\n{digest or hashlib.sha256(data).hexdigest()}  {name}\n".encode()
+            r = io.BytesIO(body)
+            r.headers = {"Content-Length": str(len(body))}
+            return r
+        self.m.fetch = fetch
+        return asked
+
+    def test_install_and_remove(self):
+        asked = self.web(self.package())
+        self.m.install()
+        self.assertTrue(all(u.startswith(("https://product-details.mozilla.org/", "https://archive.mozilla.org/")) for u in asked))
+        self.assertEqual(self.ui.browser_version(self.m.APP), "153.9.0")
+        self.assertFalse(os.path.exists(self.m.STATUS))
+        self.assertEqual(os.listdir(self.m.CACHE), [])
+        os.makedirs(self.m.PROFILE)
+        self.m.remove()
+        self.assertEqual([os.path.exists(p) for p in (self.m.APP, self.m.PROFILE, self.m.CACHE)], [False] * 3)
+        self.assertEqual(self.ui.browser_version(self.m.APP), "")
+
+    def test_bad_downloads(self):
+        """核對不符、版本奇怪、想寫到別的地方或內容不對，都不能安裝，也不能動到原本的版本。"""
+        self.web(self.package())
+        self.m.install()
+        for data, digest, version in ((self.package(), "1" * 64, "153.9.0esr"), (self.package(), None, "../x"),
+                                      (self.package("../evil"), None, "154.0esr"), (self.package("firefox/x"), None, "154.0esr"),
+                                      (b"junk", None, "154.0esr")):
+            with self.subTest(version=version, digest=digest), self.assertRaises(self.m.Problem):
+                self.web(data, digest, version)
+                self.m.install()
+            self.assertEqual(self.ui.browser_version(self.m.APP), "153.9.0")
+            self.assertFalse((self.dir / "evil").exists() or (self.dir / "base/evil").exists() or (self.dir / "base/new").exists())
+
+    def test_preferences(self):
+        self.m.prepare()
+        text = pathlib.Path(self.m.PROFILE, "user.js").read_text(encoding="utf-8")
+        self.assertIn('user_pref("browser.startup.page", 3);', text)
+        self.assertIn("Downloads", text)
+        for line in text.splitlines():
+            self.assertRegex(line, r'^user_pref\("[\w.]+", (\d+|true|false|"[^"]*")\);$')
+        json.loads((OVERLAY / "etc/firefox/policies/policies.json").read_text())
+
+    def test_state(self):
+        s = self.ui.browser_state
+        self.assertEqual(s("", "")[:2], ("", "還沒有安裝"))
+        self.assertEqual(s("153.9.0", "")[:2], ("on", "Firefox 153.9.0"))
+        self.assertEqual(s("", '{"state": "downloading", "progress": 0.5, "text": ""}')[:2], ("busy", "正在下載 50%"))
+        self.assertEqual(s("", '{"state": "error", "progress": 0, "text": "壞了"}')[0::2], ("error", "壞了"))
+        self.assertEqual(s("", "[]")[0], "")
+
+
+class Keyboard(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_ui("surface-keyboard")
+
+    def test_layout(self):
+        """每一格都剛好用到一次，而且每個字元都送得出去。"""
+        for letters in (True, False):
+            cells = [(row, c) for _, col, row, width in self.m.key_layout(letters) for c in range(col, col + width)]
+            self.assertEqual(len(cells), len(set(cells)))
+            self.assertTrue(all(0 <= c < 20 for _, c in cells))
+            self.assertEqual(sum(row == 4 for row, _ in cells), 20)
+            for name, *_ in self.m.key_layout(letters):
+                self.assertTrue(name in self.m.CODES or name in self.m.NAMED or name in ("shift", "page", "lang", "space"), name)
+        self.assertEqual(self.m.CODES["a"], (30, False))
+        self.assertEqual(self.m.CODES["?"], (53, True))
+        self.assertEqual(self.m.CODES["@"], (3, True))
+        self.assertEqual({chr(c) for c in range(32, 127)} - set(self.m.CODES), set())
+
+    def test_place(self):
+        size = (2736, 1824)
+        self.assertEqual(self.m.read_place("10 20", *size), (10, 20))
+        x, y = self.m.read_place("99999 -5", *size)
+        self.assertEqual((x + self.m.WIDTH, y), (2736, 0))
+        for junk in ("", "a b", "1"):
+            x, y = self.m.read_place(junk, *size)
+            self.assertLess(y + self.m.HEIGHT, 1824)
+            self.assertEqual(x, (2736 - self.m.WIDTH) // 2)
+
+    def test_typing(self):
+        """中文模式組字、選字；大寫、數字和密碼欄位直接輸入。"""
+        got = []
+
+        class Out:
+            def commit(self, text):
+                if text:
+                    got.append("字:" + text)
+
+            def type(self, name):
+                got.append(name)
+
+        class Pinyin:
+            preedit, words = "", []
+
+            def press(self, name):
+                if name == "space":
+                    self.preedit = ""
+                    return True, "你"
+                if name == "delete":
+                    self.preedit = self.preedit[:-1]
+                    return True, ""
+                if name == ",":
+                    return True, "，"
+                if not name.isalpha():
+                    return False, ""
+                self.preedit += name
+                return True, ""
+
+            def clear(self):
+                self.preedit = ""
+        t = self.m.Typist(Out(), Pinyin())
+
+        def go(*names):
+            got.clear()
+            for n in names:
+                t.press(n)
+            return list(got)
+        self.assertEqual(go("n", "i", "space"), ["字:你"])
+        self.assertEqual(go("space", "delete", "ok", "1", ","), [" ", "delete", "ok", "1", "字:，"])
+        self.assertEqual(go("n", "delete", "delete"), ["delete"])
+        t.shift = 1
+        self.assertEqual(go("n", "space"), ["N", " "])
+        t.shift = 2
+        self.assertEqual(go("a", "b"), ["A", "B"])
+        t.shift = 0
+        t.plain = True     # 密碼欄位
+        self.assertEqual(go("n", ","), ["n", ","])
+        t.language()       # 使用者自己切回中文
+        self.assertTrue(t.chinese)
+        t.press("n")
+        t.language()
+        self.assertEqual((t.chinese, t.pinyin.preedit), (False, ""))
+        self.assertEqual(go("n"), ["n"])
+        t = self.m.Typist(Out(), None)     # 沒有詞庫
+        t.language()
+        self.assertEqual(go("n", "space"), ["n", " "])
+
+    def test_wayland(self):
+        """和假的 Sway 對話：進出輸入欄位的通知，以及送出的文字和按鍵。"""
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        m, seen, asked = self.m, [], []
+        event = lambda target, op, body=b"": struct.pack("=II", target, (len(body) + 8) << 16 | op) + body
+        names = ["wl_seat", "zwp_input_method_manager_v2", "zwp_virtual_keyboard_manager_v1"]
+
+        def server():
+            data = b""
+            while True:
+                try:
+                    part = b.recv(65536)
+                except OSError:
+                    return
+                if not part:
+                    return
+                data += part
+                while len(data) >= 8 and len(data) >= struct.unpack_from("=II", data)[1] >> 16:
+                    target, word = struct.unpack_from("=II", data)
+                    body, data = data[8:word >> 16], data[word >> 16:]
+                    asked.append((target, word & 0xffff, body))
+                    if (target, word & 0xffff) == (1, 1):
+                        b.sendall(b"".join(event(2, 0, struct.pack("=I", i + 1) + m.pack_string(n) + struct.pack("=I", 1))
+                                           for i, n in enumerate(names)))
+                    elif (target, word & 0xffff) == (1, 0):
+                        b.sendall(event(struct.unpack("=I", body)[0], 0, struct.pack("=I", 0)))
+        threading.Thread(target=server, daemon=True).start()
+        old = getattr(os, "memfd_create", None), getattr(socket, "send_fds", None)
+        if not old[0]:      # Windows 沒有這兩個功能
+            os.memfd_create = lambda name: os.open(os.devnull, os.O_WRONLY)
+            socket.send_fds = lambda s, data, fds: s.sendall(b"".join(data))
+            self.addCleanup(lambda: (delattr(os, "memfd_create"), old[1] and setattr(socket, "send_fds", old[1])))
+        w = m.Wayland(a, lambda active, plain: seen.append((active, plain)))
+        method = w.method
+        w.commit("不會送出")
+
+        def tell(*events):
+            b.sendall(b"".join(events))
+            time.sleep(.05)
+            w.read()
+        tell(event(method, 0), event(method, 4, struct.pack("=II", 0, 0)), event(method, 5))
+        tell(event(method, 5))                         # 打字時的更新，不能當成換欄位
+        tell(event(method, 1), event(method, 0), event(method, 4, struct.pack("=II", 0, 8)), event(method, 5))
+        self.assertEqual(seen, [(True, False), (True, True)])
+        asked.clear()
+        w.commit("你好")
+        w.type("A")
+        w.shortcut("c")
+        w.sync()
+        self.assertEqual([x for x in asked if x[0] == method],
+                         [(method, 0, m.pack_string("你好")), (method, 3, struct.pack("=I", 3))])
+        keys = [(op, struct.unpack("=" + "I" * (len(d) // 4), d)[1 if op == 1 else 0:]) for t, op, d in asked if t == w.keyboard]
+        self.assertEqual(keys, [(2, (1, 0, 0, 0)), (1, (30, 1)), (1, (30, 0)), (2, (0, 0, 0, 0)),
+                                (2, (4, 0, 0, 0)), (1, (46, 1)), (1, (46, 0)), (2, (0, 0, 0, 0))])
+        tell(event(method, 1), event(method, 5))
+        self.assertEqual(seen[-1], (False, True))
+        with self.assertRaises(OSError):
+            tell(event(method, 6))
+
+
 class Files(unittest.TestCase):
     def test_lf(self):
         for p in ROOT.rglob("*"):
@@ -645,6 +897,15 @@ class Auto(unittest.TestCase):
         self.assertEqual(self.run_for(300, True, touch=True), [])
         self.assertEqual(self.run_for(300, True, page=True)[0][1], "connect")
         self.assertGreaterEqual(self.idle, 60)
+
+    def test_browser(self):
+        """瀏覽器開著時不連線；沒有操作會熄屏、一碰就亮；關閉後留在主畫面。"""
+        self.assertEqual(self.run_for(595, True, "browser"), [])
+        self.assertEqual([a for _, a in self.run_for(60, True, "browser")], ["blank"])
+        self.assertEqual([a for _, a in self.run_for(5, True, "browser", touch=True)], ["wake"])
+        self.assertEqual(self.run_for(60, True, "browser", touch=True), [])
+        self.auto.ended(self.now, 700, False)
+        self.assertEqual(self.run_for(300, True), [])
 
     def test_moonlight_open(self):
         self.assertEqual(self.run_for(3000, True, "gui"), [])

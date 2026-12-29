@@ -118,7 +118,7 @@ echo "== 從 USB 安裝"
 boot "$OUT/install.txt" "$W/first.sh" -device qemu-xhci -drive if=none,id=usb,format=raw,file="$W/usb.img" -device usb-storage,drive=usb,bootindex=1
 if wait_for "$OUT/install.txt" INSTALL-READY 120; then
   # 主畫面 → 設定 → 系統檢查 → 安裝 → 勾選兩項 → 下一步 → 清空並安裝
-  keys shift-tab shift-tab ret wait:3 tab tab tab tab ret wait:3 shot:check ret wait:3 shot:install1 spc tab spc tab shot:install2 ret wait:2 shot:install3 tab ret wait:6 shot:install4
+  keys shift-tab shift-tab ret wait:3 tab tab tab tab tab ret wait:3 shot:check ret wait:3 shot:install1 spc tab spc tab shot:install2 ret wait:2 shot:install3 tab ret wait:6 shot:install4
   wait_for "$OUT/install.txt" INSTALL-END 420 || true
   keys wait:1 shot:install5 || true
 fi

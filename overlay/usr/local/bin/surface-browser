@@ -1,0 +1,237 @@
+#!/usr/bin/python3
+"""瀏覽器：系統沒有預裝 Firefox，由使用者在「瀏覽器」頁自己選擇安裝。
+用法：surface-browser install   從 Mozilla 官網下載 Firefox ESR 並安裝；進度寫在狀態檔，給主畫面顯示
+      surface-browser remove    移除 Firefox，連同書籤和登入狀態；下載的檔案會留著
+      surface-browser open      打開，直到關閉才結束；同時啟動懸浮鍵盤
+      surface-browser close     關閉（下次會恢復分頁）；關不掉時再執行一次就強制結束
+放在使用者自己的資料夾，所以 Firefox 能自行更新，不必等 Phosphor 出新版。更新 Phosphor 時由 surface-slot 帶過去。"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+CONF = os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config"))
+BASE = os.path.join(HOME, ".local/share/phosphor")
+APP = os.path.join(BASE, "firefox")
+PROFILE = os.path.join(CONF, "phosphor-browser")
+CACHE = os.path.join(HOME, ".cache/phosphor-browser")
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+STATUS = os.path.join(RUN, "surface-browser-status")
+PID = os.path.join(RUN, "surface-browser")            # 存在：瀏覽器開著，內容是程式編號
+CLOSING = os.path.join(RUN, "surface-browser-closing")  # 存在：已經要求關閉過一次
+LOG = os.path.join(HOME, ".local/state/browser.log")
+SHARED = "/srv/surface/files"                         # 資料碟：放在這裡主電腦也看得到
+VERSIONS = "https://product-details.mozilla.org/1.0/firefox_versions.json"
+RELEASES = "https://archive.mozilla.org/pub/firefox/releases/{}/"
+LANG = "zh-TW"
+MAX_SIZE = 300 << 20
+NEED = 700 << 20    # 安裝時要有的空間：下載檔、解開後的程式和一些餘裕
+CHUNK = 1 << 18
+
+
+class Problem(Exception):
+    """可以直接給使用者看的錯誤。"""
+
+
+def status(state, progress=0.0, text=""):
+    with open(STATUS + ".new", "w", encoding="utf-8") as f:
+        json.dump({"state": state, "progress": round(progress, 3), "text": text}, f, ensure_ascii=False)
+    os.replace(STATUS + ".new", STATUS)
+
+
+def forget(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def fetch(url):
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "phosphor-browser"}), timeout=30)
+
+
+def latest():
+    """長期支援版的最新版本，以及官方公布的 SHA-256。"""
+    with fetch(VERSIONS) as r:
+        version = json.loads(r.read(1 << 16)).get("FIREFOX_ESR", "")
+    if not re.fullmatch(r"\d+(\.\d+){1,2}esr", version):
+        raise Problem("Mozilla 的版本資訊格式不正確，沒有安裝。")
+    name = f"linux-x86_64/{LANG}/firefox-{version}.tar.xz"
+    with fetch(RELEASES.format(version) + "SHA256SUMS") as r:
+        sums = r.read(8 << 20).decode("ascii", "replace")
+    found = re.search(rf"^([0-9a-f]{{64}})  {re.escape(name)}$", sums, re.M)
+    if not found:
+        raise Problem("找不到這個版本的核對碼，沒有安裝。")
+    return RELEASES.format(version) + name, found[1]
+
+
+def install():
+    os.makedirs(BASE, exist_ok=True)
+    os.makedirs(CACHE, exist_ok=True)
+    package, new = os.path.join(CACHE, "firefox.tar.xz"), os.path.join(BASE, "new")
+    shutil.rmtree(new, ignore_errors=True)
+    if shutil.disk_usage(BASE).free < NEED:
+        raise Problem("空間不足，安裝 Firefox 需要約 700 MB。")
+    status("downloading")
+    try:
+        url, want = latest()
+        digest, have = hashlib.sha256(), 0
+        with fetch(url) as r, open(package, "wb") as f:
+            size = int(r.headers.get("Content-Length") or 0)
+            if not 0 < size <= MAX_SIZE:
+                raise Problem("下載的檔案大小不正確，沒有安裝。")
+            while part := r.read(CHUNK):
+                have += len(part)
+                if have > size:
+                    raise Problem("下載的檔案大小不正確，沒有安裝。")
+                f.write(part)
+                digest.update(part)
+                status("downloading", have / size)
+        if digest.hexdigest() != want:
+            raise Problem("下載的檔案核對不符，沒有安裝。")
+        status("unpacking")
+        with tarfile.open(package, "r:xz") as t:
+            t.extractall(new, filter="data")   # data：不接受跑出資料夾的路徑或特殊檔案
+        if not os.access(os.path.join(new, "firefox", "firefox"), os.X_OK):
+            raise Problem("下載的檔案內容不正確，沒有安裝。")
+        shutil.rmtree(APP, ignore_errors=True)
+        os.replace(os.path.join(new, "firefox"), APP)
+    except (OSError, ValueError, EOFError, tarfile.TarError) as e:
+        raise Problem(f"無法下載或安裝 Firefox，請確認網路後再試。（{e}）") from None
+    finally:
+        forget(package)
+        shutil.rmtree(new, ignore_errors=True)
+    if hasattr(os, "sync"):
+        os.sync()
+    forget(STATUS)
+
+
+def running():
+    """瀏覽器的程式編號；沒有開著就是 0。"""
+    try:
+        with open(PID, encoding="ascii") as f:
+            pid = int(f.read())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return 0
+
+
+def remove():
+    if running():
+        raise Problem("請先關閉瀏覽器。")
+    for path in (APP, PROFILE, CACHE):
+        shutil.rmtree(path, ignore_errors=True)
+    if os.path.exists(APP):
+        raise Problem("沒有完全移除，請再試一次。")
+    forget(STATUS)
+
+
+def downloads():
+    """下載的檔案放哪裡：有資料碟就放那裡，主電腦可以直接拿；沒有就放在使用者資料夾。"""
+    folder = os.path.join(SHARED, "下載") if os.path.ismount(os.path.dirname(SHARED)) else os.path.join(HOME, "Downloads")
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def preferences(folder):
+    """每次打開都套用的設定；其他設定由使用者在 Firefox 裡自己決定。"""
+    return {
+        "layout.css.devPixelsPerPx": "2.0",       # Sway 不縮放，所以由瀏覽器自己放大
+        "browser.uidensity": 2,                   # 工具列用觸控的大小
+        "dom.w3c_touch_events.enabled": 1,
+        "browser.startup.page": 3,                # 恢復上次的分頁
+        "browser.tabs.warnOnClose": False,
+        "browser.warnOnQuit": False,
+        "browser.download.folderList": 2,
+        "browser.download.dir": folder,
+        "browser.cache.disk.parent_directory": CACHE,   # 更新 Phosphor 時不必帶著暫存
+        "browser.cache.disk.smart_size.enabled": False,
+        "browser.cache.disk.capacity": 131072,    # 暫存最多 128 MB
+    }
+
+
+def prepare():
+    os.makedirs(PROFILE, mode=0o700, exist_ok=True)
+    with open(os.path.join(PROFILE, "user.js"), "w", encoding="utf-8") as f:
+        for name, value in preferences(downloads()).items():
+            f.write(f"user_pref({json.dumps(name)}, {json.dumps(value, ensure_ascii=False)});\n")
+
+
+def open_(*pages):
+    program = os.path.join(APP, "firefox")
+    if not os.access(program, os.X_OK):
+        raise Problem("還沒有安裝 Firefox。")
+    if running():
+        raise Problem("瀏覽器已經開著。")
+    prepare()
+    forget(CLOSING)
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    os.makedirs(CACHE, exist_ok=True)
+    env = dict(os.environ, MOZ_ENABLE_WAYLAND="1")
+    env.pop("GDK_BACKEND", None)
+    keyboard = None
+    try:
+        with open(LOG, "w", encoding="utf-8") as log:
+            browser = subprocess.Popen([program, "--profile", PROFILE, "--name", "firefox", *pages],
+                                       stdout=log, stderr=log, env=env)
+            with open(PID, "w", encoding="ascii") as f:
+                f.write(str(browser.pid))
+            keyboard = subprocess.Popen(["surface-keyboard"], stdout=log, stderr=log)
+            code = browser.wait()
+        # 被要求結束（負數）或使用者自己關閉都算正常
+        if code > 0:
+            raise Problem("Firefox 沒有正常結束，請再打開一次。")
+    finally:
+        if keyboard:
+            keyboard.terminate()
+            keyboard.wait()
+        forget(PID)
+        forget(CLOSING)
+        subprocess.run(["swaymsg", "-q", 'workspace number 1; [app_id="tw.surface.display"] focus'], check=False)
+
+
+def close():
+    pid = running()
+    if not pid:
+        return
+    if os.path.exists(CLOSING) and time.time() - os.path.getmtime(CLOSING) > 1:
+        os.kill(pid, signal.SIGKILL)
+        return
+    with open(CLOSING, "w", encoding="ascii"):
+        pass
+    # 用關閉視窗的方式，Firefox 才會存好分頁；還在下載時它會先問
+    subprocess.run(["swaymsg", "-q", '[app_id="(?i)^firefox"] kill'], check=False)
+
+
+def main(args):
+    command = {"install": install, "remove": remove, "open": open_, "close": close}.get(args[0] if args else "")
+    if not command:
+        sys.exit(__doc__)
+    try:
+        if command in (install, remove):
+            import fcntl
+            with open(os.path.join(RUN, "surface-browser-lock"), "w", encoding="ascii") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    raise Problem("正在安裝或移除，請稍候。") from None
+                command()
+        else:
+            command(*args[1:])
+    except Problem as e:
+        if command is install:
+            status("error", 0, str(e))
+        sys.exit(str(e))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

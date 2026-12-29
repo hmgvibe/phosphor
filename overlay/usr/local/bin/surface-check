@@ -34,6 +34,9 @@ fi
 b=$(ls -d /sys/class/backlight/*/ 2>/dev/null | head -1)
 if [ -n "$b" ] && [ -w "${b}brightness" ]; then ok "可以調整螢幕亮度"; else bad "不能調整螢幕亮度"; fi
 
+if wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | grep -q 'media.class = "Audio/Sink"' &&
+  ! wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | grep -q auto_null; then ok "找到喇叭"; else bad "沒有找到喇叭"; fi
+
 if [ -e /etc/phosphor-installed ]; then ok "系統已安裝在內建硬碟"; fi
 for d in /sys/block/nvme*; do
   [ -e "$d" ] && [ ! -e /etc/phosphor-installed ] || continue

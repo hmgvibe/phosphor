@@ -230,6 +230,37 @@ def disk_state(line):
         return "", "給主電腦存檔", ""
 
 
+BROWSER_APP = os.path.expanduser("~/.local/share/phosphor/firefox")
+BROWSER_STATUS = os.path.join(RUN_DIR, "surface-browser-status")   # surface-browser：安裝進度或錯誤
+VOLUME_FILE = os.path.join(RUN_DIR, "surface-volume")              # surface-volume：剛調過的音量
+
+
+def browser_version(app=BROWSER_APP):
+    """已安裝的 Firefox 版本；沒有安裝就是空字串。"""
+    try:
+        with open(os.path.join(app, "application.ini"), encoding="utf-8", errors="replace") as f:
+            m = re.search(r"^Version=([\d.]+)", f.read(), re.M)
+    except OSError:
+        return ""
+    return m[1] if m else "?"
+
+
+def browser_state(version, line):
+    """回傳 (狀態, 菜單的簡短說明, 完整說明, 進度)。狀態：on、busy、error、空白（沒有安裝）。"""
+    try:
+        got = json.loads(line)
+        state, part, text = got["state"], float(got["progress"]), str(got["text"])
+    except (ValueError, KeyError, TypeError):
+        state, part, text = "", 0, ""
+    if state == "downloading":
+        return "busy", f"正在下載 {part:.0%}", "正在從 Mozilla 下載 Firefox…", part * .9
+    if state == "unpacking":
+        return "busy", "正在安裝", "正在安裝 Firefox…", .92
+    if version:
+        return "on", f"Firefox {version}", "", 1
+    return ("error", "沒有裝成功", text, 0) if state == "error" else ("", "還沒有安裝", "", 0)
+
+
 def disk_busy(line):
     """主電腦還開著資料碟裡的檔案時，回傳 (檔案數, 說明)；沒有就是 (0, "")。"""
     try:
@@ -435,7 +466,7 @@ class Auto:
         self.misses = self.tries = self.next_try = 0
 
     def step(self, now, online, idle, mode, enabled, free):
-        """mode：None、stream 或 gui。idle：沒有操作的秒數。free：畫面閒著，可以自動連線。
+        """mode：None、stream、gui 或 browser。idle：沒有操作的秒數。free：畫面閒著，可以自動連線。
 
         回傳 connect、blank、wake 或 None。
         """
@@ -451,7 +482,7 @@ class Auto:
         if mode == "stream":
             return None
         if self.blank and idle < 5:
-            self.blank, self.hold, self.eager, self.tries = False, False, online, 0
+            self.blank, self.hold, self.eager, self.tries = False, False, online and mode is None, 0
             return "wake"
         quiet = min(now - self.since, idle) >= self.BLANK_AFTER
         if mode is None and online and enabled and not self.hold \
@@ -847,6 +878,7 @@ def main():
             self.started_at = 0
             self.auto = Auto()
             self.beat = 0
+            self.adding = False      # 正在安裝或移除瀏覽器
             self.popup = False
             self.noticed = None      # 目前顯示的更新提示
             self.installing = False  # 安裝中不熄屏、不連線、不能返回
@@ -990,19 +1022,22 @@ def main():
             GLib.timeout_add(SHUTDOWN_WAIT * 1000, lambda: (self.background(read_battery, off), False)[1])
 
         def show_brightness(self):
-            level = brightness_percent(read_line(BRIGHTNESS_FILE))
+            """音量鍵調過亮度，或瀏覽器開著時調過音量。"""
+            sound = self.mode() == "browser"
+            volume = read_line(VOLUME_FILE)
+            level = (int(volume) if volume.isdigit() else None) if sound else brightness_percent(read_line(BRIGHTNESS_FILE))
             if level is None or self.auto.blank:
                 return
-            if "brightness" not in self.floats:
+            if "brightness" not in self.floats or self.osd["sound"] != sound:
                 row = box(False, gap=32)
                 row.add_css_class("toast")
                 bar, words = Gtk.ProgressBar(valign=Gtk.Align.CENTER), label("", width_chars=5, xalign=1)
-                for w in (label("亮度"), bar, words):
+                for w in (label("音量" if sound else "亮度"), bar, words):
                     row.append(w)
-                self.osd = {"bar": bar, "words": words, "turn": 0}
+                self.osd = {"bar": bar, "words": words, "turn": 0, "sound": sound}
                 self.float_on("brightness", row, 0, bottom=True)
             osd = self.osd
-            osd["bar"].set_fraction(level / 100)
+            osd["bar"].set_fraction(min(1, level / 100))
             osd["words"].set_label(f"{level}%")
             osd["turn"] += 1   # 連續調整時重新計時，停下來 1.5 秒後才收起
             turn = osd["turn"]
@@ -1011,6 +1046,8 @@ def main():
         def mode(self):
             if not self.busy:
                 return None
+            if self.kind == "browser":
+                return "browser"
             return "stream" if self.kind == "pair" or os.path.exists(CLI_FILE) else "gui"
 
         def idle(self):
@@ -1048,7 +1085,10 @@ def main():
             free = not self.camera and idle >= (5 if self.live and not self.popup else 60)  # 在其他頁面或彈窗操作時不要打斷
             action = self.auto.step(time.monotonic(), online, idle, self.mode(),
                                     read_line(AUTO_FILE) != "off", free)
-            if action == "blank":
+            if self.mode() == "browser" and action:   # 瀏覽器開著：只關背光，不關閉它；播影片時不會走到這裡
+                on = "off" if action == "blank" else "on"
+                self.background(lambda: run(["surface-brightness", on]), lambda _: None)
+            elif action == "blank":
                 if self.busy:
                     self.lost = True
                     self.background(lambda: run(["surface-session", "stop"]), lambda _: None)
@@ -1196,6 +1236,7 @@ def main():
                 ("Wi-Fi", self.wifi_now, self.wifi_page),
                 ("主電腦", read_line(HOST_FILE) or "還沒設定", self.host_page),
                 ("Moonlight", "其他程式、串流設定", moonlight),
+                ("瀏覽器", browser_state(browser_version(), read_line(BROWSER_STATUS))[1], self.browser_page),
                 ("鏡頭", camera_text(), self.camera_page),
                 *disk,
                 ("系統檢查與更新", "Phosphor 版本 " + (read_line("/etc/phosphor-version") or "?"), self.check_page))]
@@ -1324,7 +1365,7 @@ def main():
                 os.remove(MANUAL_FILE)
             except OSError:
                 pass
-            self.say("正在啟動…短按電源鍵可以隨時返回")
+            self.say("正在打開瀏覽器…短按電源鍵可以隨時返回" if args[0] == "browser" else "正在啟動…短按電源鍵可以隨時返回")
             self.busy += 1
 
             def done(result):
@@ -1334,12 +1375,15 @@ def main():
                     return
                 manual = os.path.exists(MANUAL_FILE)
                 # 配對成功後接著自動連線；其他情況只有意外中斷才重試
-                retry = ok if self.kind == "pair" else not manual and (
+                browser = self.kind == "browser"
+                retry = ok if self.kind == "pair" else not manual and not browser and (
                     self.lost or not ok or (self.kind == "stream" and stream_state() == "lost"))
                 self.auto.ended(time.monotonic(), time.monotonic() - self.started_at, retry)
                 if self.live:
                     if self.kind == "pair" and not ok:
                         text = f"配對沒有完成。{out[-120:]}"
+                    elif browser and not ok:
+                        text = out[-120:] or "瀏覽器沒有正常結束。"
                     elif self.kind == "stream" and retry:
                         text = "連線中斷，主電腦可用時會自動重試。" if self.auto.tries < Auto.TRIES \
                             else "連不上，請確認主電腦後按「連線」。"
@@ -1673,6 +1717,96 @@ def main():
                 area.append(go)
                 go.grab_focus()
             self.background(lambda: run(["/usr/local/sbin/surface-disk", "info"]), done)
+
+        # 瀏覽器：沒有預裝，由使用者自己選擇安裝。離開這一頁時安裝會繼續
+        def browser_page(self):
+            area = box(gap=28, margin_top=24)
+            self.page("瀏覽器", area)
+            shown, asked = [None], [0]
+
+            def work(command):
+                if self.adding:
+                    return
+                self.adding = True
+                shown[0] = None
+
+                def done(result):
+                    self.adding = False
+                    if area.get_root():
+                        shown[0] = None
+                        draw("" if result[0] else result[1][-200:])
+                self.background(lambda: run(["surface-browser", command], timeout=None), done)
+
+            def start():
+                self.home()    # 關閉瀏覽器後回到主畫面
+                self.session("browser")
+
+            def card(name, text):
+                line = box(False, gap=28)
+                line.add_css_class("item")
+                line.append(label(name, "note", xalign=0, width_chars=14))
+                line.append(label(text, "name", xalign=0, hexpand=True))
+                area.append(line)
+
+            def draw(problem=""):
+                version = browser_version()
+                kind, short, text, part = browser_state(version, read_line(BROWSER_STATUS))
+                if self.adding and kind != "busy":     # 剛按下，還沒有進度
+                    kind, short, text, part = "busy", "", "正在移除…" if version else "正在準備下載…", 0
+                elif kind == "busy" and not self.adding:   # 主畫面曾經重新啟動，之前的安裝已經中斷
+                    kind, text = "", ""
+                if (kind, text) == shown[0]:
+                    if kind == "busy":
+                        self.browser_bar.set_fraction(part)
+                    return
+                shown[0] = (kind, text)
+                while area.get_first_child():
+                    area.remove(area.get_first_child())
+                if kind == "busy":
+                    area.append(label(text, "state", xalign=0))
+                    self.browser_bar = Gtk.ProgressBar(fraction=part)
+                    area.append(self.browser_bar)
+                    if not version:
+                        area.append(label("可以先離開這一頁，會在背景繼續安裝。", "state", xalign=0))
+                    return
+                if problem or text:
+                    area.append(label(problem or text, "warn", wrap=True, xalign=0))
+                if kind == "on":
+                    card("版本", f"Firefox {version}，會自動更新")
+                    card("下載的檔案", "存到資料碟的「下載」，主電腦也看得到" if read_line(DISK_STATUS) else "留在這台 Surface")
+                    card("返回主畫面", "短按電源鍵，下次會恢復分頁")
+                    card("音量", "開著瀏覽器時按音量鍵")
+                    go = button("打開瀏覽器", start, "main", "go")
+                    area.append(go)
+
+                    def drop():
+                        if time.monotonic() > asked[0]:
+                            asked[0] = time.monotonic() + 10
+                            remove.set_label("再按一次確定移除，書籤和登入狀態也會刪除")
+                            return
+                        work("remove")
+                        draw()
+                    remove = button("移除 Firefox", drop, "choice")
+                    area.append(remove)
+                else:
+                    area.append(label("主電腦沒開的時候，也可以直接在 Surface 上網、看影片。\n"
+                                      "會從 Mozilla 官方網站下載 Firefox 長期支援版，約 90 MB，安裝後占用約 350 MB。\n"
+                                      "不需要時可以隨時移除。", "state", wrap=True, xalign=0))
+
+                    def add():
+                        work("install")
+                        draw()
+                    go = button("安裝 Firefox", add, "main", "go")
+                    area.append(go)
+                go.grab_focus()
+
+            def refresh():
+                if not area.get_root():
+                    return False
+                draw()     # 沒有變化時不會重畫
+                return True
+            draw()
+            GLib.timeout_add(500, refresh)
 
         # 安裝到內建硬碟。會清空硬碟，所以要勾選兩項、再到下一頁確認
         def install_page(self):

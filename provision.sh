@@ -89,6 +89,21 @@ apt-get purge -y gcc make "linux-headers-$k"
 apt-get autoremove -y --purge
 depmod "$k"
 
+# 拼音輸入：先編譯好，第一次打字才不用等。只啟用一種輸入方式，每頁 8 個候選字
+apt-get install -y --no-install-recommends librime-bin
+tmp=$(mktemp -d)
+rime=/usr/local/share/surface/rime
+mkdir -p $rime
+printf 'patch:\n  schema_list:\n    - schema: luna_pinyin\n  "menu/page_size": 8\n' > "$tmp/default.custom.yaml"
+rime_deployer --build "$tmp" /usr/share/rime-data $rime
+for f in /usr/share/rime-data/build/{luna_pinyin,stroke}.*.bin; do   # 套件已經編譯好的詞庫不會再產生一份
+  [ ! -e "$f" ] || [ -e "$rime/${f##*/}" ] || ln -s "$f" "$rime/"
+done
+ls -lL $rime
+rm -rf "$tmp"
+apt-get purge -y librime-bin
+apt-get autoremove -y --purge
+
 # 開機程式：取出 Debian 簽署過的檔案，放在隨身碟通用路徑，不執行 grub-install
 tmp=$(mktemp -d)
 chmod 755 "$tmp"

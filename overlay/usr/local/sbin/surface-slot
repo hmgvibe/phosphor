@@ -82,16 +82,45 @@ locate() { # 目前在哪一區
   [ -s "$ENVFILE" ] || die "找不到開機設定。"
 }
 
-stage() {
-  local archive=$1 target part total used pid p new=$WORK/new item
-  locate
-  [ "$(value slot "$ENVFILE")" = "$here" ] || die "剛更新的版本還在確認中，請幾分鐘後再試。"
+# 換版本時要帶過去的東西：網路、配對、設定、鏡頭韌體（不能公開散布，所以更新檔裡沒有），
+# 以及使用者自己安裝的瀏覽器、書籤、登入狀態、下載的檔案和音量
+CARRY=(etc/machine-id etc/NetworkManager/system-connections var/lib/NetworkManager home/display/.config
+  usr/lib/firmware/intel/ipu/ipu4p_fw.bin home/display/.local/share/phosphor home/display/Downloads
+  home/display/.local/state/wireplumber)
+
+carry() { # 從目前的系統（或 $2）複製到新的系統 $1
+  local new=$1 old=${2:-} item need=0 free size
+  for item in "${CARRY[@]}"; do
+    rm -rf "${new:?}/$item"
+    [ -e "$old/$item" ] || continue
+    size=$(du -sm "$old/$item" | cut -f1); need=$((need + size))
+  done
+  free=$(df -BM --output=avail "$new" | tail -1 | tr -dc 0-9)
+  [ $((need + 150)) -le "$free" ] || die "空間不足，不能更新。請先在瀏覽器刪除一些下載的檔案。"
+  for item in "${CARRY[@]}"; do
+    [ -e "$old/$item" ] || continue
+    mkdir -p "$(dirname "$new/$item")"
+    cp -a "$old/$item" "$new/$item"
+  done
+  # 兩個版本的使用者編號可能不同；中間新建的資料夾也要屬於使用者，否則主畫面不能寫入紀錄
+  for item in .config .local Downloads; do
+    [ ! -e "$new/home/display/$item" ] || chown -R --reference="$new/home/display" "$new/home/display/$item"
+  done
+}
+
+find_other() { # 找到另一個系統區。要在同一個硬碟、名稱符合、而且沒有掛載，才會動它
   part=$(findmnt -no SOURCE /)
   target=$(blkid -U "$other_uuid") || die "找不到另一個系統區。"
-  # 要在同一個硬碟、名稱符合、而且沒有掛載，才會格式化
   [ "$(lsblk -no PARTLABEL "$target")" = "phosphor-$other" ] || die "另一個系統區的名稱不符。"
   [ "$(lsblk -no PKNAME "$target")" = "$(lsblk -no PKNAME "$part")" ] || die "另一個系統區不在同一個硬碟。"
   if lsblk -nro MOUNTPOINTS "$target" | grep -q '[^[:space:]]'; then die "另一個系統區正在使用中。"; fi
+}
+
+stage() {
+  local archive=$1 target part total used pid p new=$WORK/new
+  locate
+  [ "$(value slot "$ENVFILE")" = "$here" ] || die "剛更新的版本還在確認中，請幾分鐘後再試。"
+  find_other
 
   write_env "$ENVFILE" "$here" ""     # 寫到一半的系統絕對不能開機
   mkfs.ext4 -q -F -L surface-root -U "$other_uuid" -m 1 -O ^metadata_csum_seed,^orphan_file "$target"
@@ -107,15 +136,7 @@ stage() {
   done
   wait "$pid" || die "解開更新檔時發生錯誤。"
 
-  # 帶過去的東西：網路、配對、設定，以及鏡頭韌體（不能公開散布，所以更新檔裡沒有）
-  for item in etc/machine-id etc/NetworkManager/system-connections var/lib/NetworkManager \
-    home/display/.config usr/lib/firmware/intel/ipu/ipu4p_fw.bin; do
-    [ -e "/$item" ] || continue
-    rm -rf "${new:?}/$item"
-    mkdir -p "$(dirname "$new/$item")"
-    cp -a "/$item" "$new/$item"
-  done
-  if [ -e "$new/home/display/.config" ]; then chown -R --reference="$new/home/display" "$new/home/display/.config"; fi
+  carry "$new"
   write_slot "$new" "$other_uuid" "$A" "$B" "$ESP"
   ls "$new"/boot/vmlinuz-*surface* "$new"/boot/initrd.img-*surface* "$new/usr/local/bin/surface-ui" > /dev/null
   grep -q "$other_uuid" "$new/boot/grub/grub.cfg"
@@ -126,15 +147,26 @@ stage() {
   echo 100
 }
 
+try() { # 準備好之後可能過了好幾天才更新，所以再帶一次最新的設定、書籤和檔案
+  local target part new=$WORK/new
+  locate
+  [ "$(value slot "$ENVFILE")" = "$here" ] || die "剛更新的版本還在確認中，請幾分鐘後再試。"
+  find_other
+  mkdir -p "$new"
+  mount -o noatime "$target" "$new"
+  carry "$new"
+  sync
+  umount "$new"
+  write_env "$ENVFILE" "$here" "$other"
+}
+
 case "${1:-}" in
   write) write_slot "${@:2}" ;;
   esp) write_esp "${@:2}" ;;
   env) write_env "$2" "$3" "$4" ;;
   where) locate; echo "$here $(value slot "$ENVFILE") $(value try "$ENVFILE")" ;;
   stage) stage "$2" ;;
-  try)
-    locate
-    [ "$(value slot "$ENVFILE")" = "$here" ] || die "剛更新的版本還在確認中，請幾分鐘後再試。"
-    write_env "$ENVFILE" "$here" "$other" ;;
+  try) try ;;
+  carry) carry "$2" "$3" ;;   # 只給測試用
   *) sed -n '3,8p' "$0"; exit 2 ;;
 esac

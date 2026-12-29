@@ -5,3 +5,4 @@ ConditionPathExists=/etc/phosphor-installed
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/surface-update apply
+PrivateMounts=yes
