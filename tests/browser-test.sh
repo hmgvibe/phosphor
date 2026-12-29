@@ -110,6 +110,30 @@ PY
 as surface-browser remove; [ -e $APP ] || [ -e /home/display/.config/phosphor-browser ] && echo remove=fail || echo remove=ok
 # 檔案頁：插上隨身碟、新增資料夾（用懸浮鍵盤命名）、複製、安全退出
 K=/run/media/surface/PHOTOS
+# 假的觸控螢幕：從第二個序列埠讀座標，點一下
+cat > /var/tmp/touch.py <<'PY'
+import fcntl, struct, time
+SYN, KEY, ABS = 0, 1, 3
+ui = open("/dev/uinput", "wb", buffering=0)
+for request, value in ((0x40045564, KEY), (0x40045564, ABS), (0x40045565, 0x14a), (0x4004556e, 1)):   # 種類、BTN_TOUCH、直接觸控
+    fcntl.ioctl(ui, request, value)
+for code, top, res in ((0, 2735, 10), (1, 1823, 10), (0x2f, 9, 0), (0x35, 2735, 10), (0x36, 1823, 10), (0x39, 65535, 0)):
+    fcntl.ioctl(ui, 0x40045567, code)
+    fcntl.ioctl(ui, 0x401c5504, struct.pack("HHiiiiii", code, 0, 0, 0, top, 0, 0, res))
+fcntl.ioctl(ui, 0x405c5503, struct.pack("HHHH80sI", 3, 1, 1, 1, b"Test touchscreen", 0))
+fcntl.ioctl(ui, 0x5501)
+def send(*events):
+    ui.write(b"".join(struct.pack("llHHi", 0, 0, *e) for e in (*events, (SYN, 0, 0))))
+track = 0
+for line in open("/dev/ttyS1"):
+    x, y = map(int, line.split())
+    track += 1
+    send((ABS, 0x2f, 0), (ABS, 0x39, track), (ABS, 0x35, x), (ABS, 0x36, y), (KEY, 0x14a, 1), (ABS, 0, x), (ABS, 1, y))
+    time.sleep(.07)
+    send((ABS, 0x39, -1), (KEY, 0x14a, 0))
+PY
+stty -F /dev/ttyS1 raw -echo; python3 /var/tmp/touch.py > /var/tmp/touch.log 2>&1 &
+sleep 3; cat /var/tmp/touch.log; as swaymsg -r -t get_inputs | grep -E '"(identifier|type)"' | paste - - | grep -i touch
 echo FILES
 until_ok usb_mount 40 mountpoint -q $K
 grep " $K " /proc/mounts; ls -la $K
@@ -175,8 +199,8 @@ qemu-system-x86_64 -machine q35,accel=$accel -cpu max -smp 4 -m 4096 -display no
   -drive if=pflash,format=raw,file="$W/vars.fd" \
   -device qemu-xhci -drive if=none,id=usb,format=raw,file="$W/usb.img" -device usb-storage,drive=usb,bootindex=1 \
   -drive if=none,id=stick,format=raw,file="$W/stick.img" \
-  -device usb-tablet -device virtio-multitouch-pci -audiodev none,id=snd -device ich9-intel-hda -device hda-output,audiodev=snd \
-  -vga none -device virtio-vga,edid=on,xres=2736,yres=1824 -nic user -serial file:"$LOG" \
+  -device usb-tablet -audiodev none,id=snd -device ich9-intel-hda -device hda-output,audiodev=snd \
+  -vga none -device virtio-vga,edid=on,xres=2736,yres=1824 -nic user -serial file:"$LOG" -serial unix:"$W/touch",server,nowait \
   -monitor unix:"$W/mon",server,nowait -qmp unix:"$W/qmp",server,nowait \
   -smbios "type=11,value=io.systemd.credential.binary:systemd.extra-unit.check.service=$unit" \
   -smbios "type=11,value=io.systemd.credential.binary:systemd.unit-dropin.multi-user.target=$drop" \

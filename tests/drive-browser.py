@@ -28,7 +28,7 @@ def link(where):
     sys.exit("連不上虛擬機")
 
 
-mon, qmp = link(MON), link(QMP)
+mon, qmp, finger = link(MON), link(QMP), link(OUT + "/touch")
 time.sleep(.5)
 
 
@@ -59,19 +59,10 @@ def click(x, y, wait=.35):
     time.sleep(wait)
 
 
-touches = [0]
-
-
 def touch(x, y, wait=.35):
-    """用手指點一下，和 Surface 上的操作一樣。"""
-    touches[0] += 1
-    kind = lambda what, axis="x", value=0, track=touches[0]: {"type": "mtt", "data": {
-        "type": what, "slot": 0, "tracking-id": track, "axis": axis, "value": value}}
-    ask(execute="input-send-event", arguments={"events": [
-        kind("begin"), kind("data", "x", int(x * 32767 / WIDTH)), kind("data", "y", int(y * 32767 / HEIGHT))]})
-    time.sleep(.08)
-    ask(execute="input-send-event", arguments={"events": [kind("end", track=-1)]})
-    time.sleep(.08 + wait)
+    """用手指點一下。座標送給虛擬機裡的假觸控螢幕（browser-test.sh 的 touch.py）。"""
+    finger.sendall(f"{int(x)} {int(y)}\n".encode())
+    time.sleep(.16 + wait)
 
 
 press = [click]     # 目前用滑鼠還是手指
