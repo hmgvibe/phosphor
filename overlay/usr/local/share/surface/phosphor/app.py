@@ -3,10 +3,10 @@ import pathlib
 import signal
 import threading
 
+from .widgets import box, button, label   # 一定要最先：它在 GTK 之前載入浮層元件，順序反了就沒有浮在串流上的提示
 from gi.repository import GLib, Gdk, Gio, Gtk, Pango
 
 from . import core
-from .widgets import box, button, label
 from .camera import Camera
 from .floats import Floats
 from .home import Home

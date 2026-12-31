@@ -917,6 +917,14 @@ class Files(unittest.TestCase):
 
 
 class Modules(unittest.TestCase):
+    def test_layer_loads_first(self):
+        """浮層元件要在 GTK 之前載入，否則低電量、亮度和音量提示都不會出現，而且沒有錯誤訊息。"""
+        widgets = (UI / "widgets.py").read_text(encoding="utf-8")
+        self.assertLess(widgets.index('CDLL("libgtk4-layer-shell'), widgets.index("import gi"))
+        first = next(l for l in (UI / "app.py").read_text(encoding="utf-8").split("\n") if l.startswith(("from .", "from gi", "import gi")))
+        self.assertTrue(first.startswith("from .widgets"), first)
+        self.assertNotIn("gi.repository", (UI / "core.py").read_text(encoding="utf-8"))   # core 比 widgets 先載入
+
     def test_names_exist(self):
         """頁面分在不同檔案，用到的 core 名稱、元件和方法都要真的存在。"""
         import ast

@@ -174,6 +174,8 @@ grep -q "rtsp://.*:8554/camera" "$W/onvif.xml" || { echo "沒有通過：ONVIF �
 for t in find find_name connect offline close blank wake blank2 resume; do check "auto_$t=ok"; done
 for t in battery charging brightness brightness_gone; do check "toast_$t=ok"; done
 check 'brightness_saved=ok'
+check 'portrait_on=ok'
+check 'portrait_off=ok'
 check 'moonlight_window=ok'
 [ $poweroff = ok ] || { echo '沒有通過：低電量自動關機' >&2; bad=1; }
 check 'moonlight_scale=2$'
