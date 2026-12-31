@@ -38,9 +38,15 @@ for f in usr/local/bin/surface-browser usr/local/bin/surface-keyboard usr/local/
   etc/firefox/policies/policies.json usr/bin/wpctl usr/bin/pipewire-pulse \
   usr/lib/x86_64-linux-gnu/{librime.so.1,libgtk-3.so.0,libasound.so.2,libavcodec.so.61} \
   usr/local/share/surface/rime/{default.yaml,luna_pinyin.schema.yaml}; do need "$f"; done
+# 開機 PIN 與加密。這個檔案一存在就代表已經加密，映像裡不能有
+for f in usr/local/sbin/surface-vault usr/bin/systemd-cryptsetup usr/bin/systemd-cryptenroll usr/sbin/cryptsetup \
+  usr/lib/x86_64-linux-gnu/{libtss2-esys.so.0,libtss2-rc.so.0,libtss2-mu.so.0,libtss2-tcti-device.so.0} \
+  etc/systemd/system/sockets.target.wants/surface-vault.socket; do need "$f"; done
+ls "$R"/lib/modules/*surface*/kernel/drivers/md/dm-crypt.ko* >/dev/null 2>&1 || { echo "  缺加密的核心模組" >&2; fail=1; }
+[ ! -e "$R/etc/phosphor-vault" ] || { echo "  映像不能標示成已加密" >&2; fail=1; }
 # 檔案頁和終端機
 for f in usr/bin/foot usr/bin/tmux etc/xdg/foot/phosphor.ini etc/phosphor-tmux.conf usr/local/bin/surface-terminal \
-  usr/local/sbin/surface-usb usr/local/share/surface/files.py usr/local/share/surface/phosphor/{core,widgets,app,home,link,network,system,storage,camera,floats,selfcheck}.py usr/local/share/surface/phosphor/style.css etc/systemd/system/surface-usb-{mount,eject}.service; do need "$f"; done
+  usr/local/sbin/surface-usb usr/local/share/surface/files.py usr/local/share/surface/phosphor/{core,widgets,app,home,link,network,system,storage,camera,floats,selfcheck,vault}.py usr/local/share/surface/phosphor/style.css etc/systemd/system/surface-usb-{mount,eject}.service; do need "$f"; done
 for m in exfat/exfat ntfs3/ntfs3; do
   ls "$R"/lib/modules/*surface*/kernel/fs/$m.ko* >/dev/null 2>&1 || { echo "  缺隨身碟格式的核心模組 $m" >&2; fail=1; }
 done

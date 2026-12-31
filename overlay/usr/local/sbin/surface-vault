@@ -1,0 +1,485 @@
+#!/usr/bin/python3
+"""加密區：內建硬碟的資料碟，加上這台 Surface 的個人資料（Wi-Fi、配對、瀏覽器、下載、紀錄）。
+由 surface-vault.socket 啟動，從標準輸入讀一行 JSON，回覆一行 JSON。只有 display 使用者能連。
+  info / key / setup / unlock / recover / change / verify
+
+加密用 LUKS2。鑰匙交給 TPM 保管，要有正確的 PIN 才拿得到，猜錯太多次會被 TPM 鎖住；另有一組復原金鑰。
+系統區沒有秘密，所以不加密，更新和退回舊版照常運作。/etc/phosphor-vault 存在就代表已經加密。"""
+import contextlib, fcntl, hashlib, hmac, importlib.machinery, importlib.util, json, os, pwd, re, secrets, shutil, subprocess, sys, tempfile, time
+
+MARK = "/etc/phosphor-vault"
+RUN = "/run/surface-vault"
+OPEN, STATUS, TRIES, TROUBLE = (f"{RUN}/{n}" for n in ("open", "status", "tries", "trouble"))
+NAME = "surface-vault"
+MAPPER = "/dev/mapper/" + NAME
+VAULT = "/run/vault"
+USER, HOME = "display", "/home/display"
+WIFI, NETWORK, JOURNAL = "/etc/NetworkManager/system-connections", "/var/lib/NetworkManager", "/var/log/journal"
+STATE = "/var/lib/surface"
+KEEP = {".bash_profile", ".bashrc", ".profile", ".bash_logout", ".hushlogin", ".ssh"}   # 解鎖前登入要用，裡面沒有秘密
+LETTERS = "abcdefghjkmnpqrstuvwxyz23456789"   # 去掉容易看錯的 i、l、o、0、1
+PIN, KEY = re.compile(r"[0-9]{6,12}"), re.compile(f"[{LETTERS}]{{24}}")
+FREE_TRIES, FIRST_WAIT, LONGEST_WAIT = 5, 30, 900
+
+
+class Problem(Exception):
+    """可以直接給使用者看的錯誤。"""
+    def __init__(self, text, **more):
+        super().__init__(text)
+        self.more = more
+
+
+def run(*args, stdin=None, env=None):
+    return subprocess.run([str(a) for a in args], input=stdin, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C.UTF-8", **(env or {})})
+
+
+def sh(*args, stdin=None, env=None):
+    p = run(*args, stdin=stdin, env=env)
+    if p.returncode:
+        raise Problem(f"{args[0]} 失敗：{(p.stderr or p.stdout).strip()[-200:]}")
+    return p.stdout
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def write(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".new", path)
+
+
+def progress(part, text):
+    write(STATUS, json.dumps({"part": part, "text": text}, ensure_ascii=False) + "\n")
+
+
+def mark():
+    return dict(line.split("=", 1) for line in read(MARK).splitlines() if "=" in line)
+
+
+def set_mark(uuid, clean):
+    write(MARK, f"UUID={uuid}\nCLEAN={'yes' if clean else 'no'}\n")
+    os.sync()
+
+
+def disk():
+    """沿用資料碟的程式，找到要用的分割區。"""
+    loader = importlib.machinery.SourceFileLoader("surface_disk", "/usr/local/sbin/surface-disk")
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("surface_disk", loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(mod)
+    return mod
+
+
+def tidy_key(text):
+    return re.sub(r"[\s-]", "", str(text).lower())
+
+
+def pin_hash(pin, salt=None):
+    salt = salt or secrets.token_hex(16)
+    return salt + ":" + hashlib.scrypt(pin.encode(), salt=bytes.fromhex(salt), n=1 << 14, r=8, p=1).hex()
+
+
+def pin_matches(pin, saved):
+    salt, _, _ = saved.strip().partition(":")
+    return bool(salt) and hmac.compare_digest(pin_hash(pin, salt), saved.strip())
+
+
+# 輸錯太多次要等待。解鎖硬碟時 TPM 另外有自己的限制，這裡讓使用者不會不小心把 TPM 鎖住
+def left():
+    """還要等幾秒才能再試。"""
+    try:
+        return max(0, round(json.loads(read(TRIES))["until"] - time.monotonic()))
+    except (ValueError, KeyError, TypeError):
+        return 0
+
+
+def missed():
+    try:
+        count = json.loads(read(TRIES))["count"] + 1
+    except (ValueError, KeyError, TypeError):
+        count = 1
+    wait = min(LONGEST_WAIT, FIRST_WAIT << min(10, count - FREE_TRIES)) if count >= FREE_TRIES else 0
+    write(TRIES, json.dumps({"count": count, "until": time.monotonic() + wait}))
+    return wait
+
+
+def guarded(check):
+    """執行一次檢查：正確就清掉次數，錯誤就記一次。"""
+    if left():
+        raise Problem("輸錯太多次，請稍後再試。", wait=left())
+    if not check():
+        wait = missed()
+        raise Problem("輸錯太多次，請稍後再試。" if wait else "不正確，請再試一次。", wait=wait, wrong=True)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(TRIES)
+
+
+def explain(text):
+    """把解鎖失敗的訊息分成：輸入錯誤 wrong、被 TPM 鎖定 locked、其他 other。"""
+    if re.search(r"lockout|No locks available", text, re.I):
+        return "locked"
+    return "wrong" if "PIN querying disabled" in text else "other"
+
+
+def attach(part, pin, name=NAME):
+    """用 TPM 和 PIN 打開。PIN 錯誤回傳 False。"""
+    p = run("systemd-cryptsetup", "attach", name, part, "-", "luks,discard,tpm2-device=auto,headless=true", env={"PIN": pin})
+    if p.returncode == 0 and os.path.exists("/dev/mapper/" + name):
+        return True
+    kind = explain(p.stderr)
+    if kind == "wrong":
+        return False
+    print(p.stderr, file=sys.stderr)
+    raise Problem("安全晶片暫時鎖定了，請過一段時間再試，或使用復原金鑰。" if kind == "locked" else
+                  "安全晶片沒有打開加密區。請重新開機再試，或使用復原金鑰。")
+
+
+def enroll(part, pin, *auth, env=None, replace=False):
+    """讓 TPM 保管一把鑰匙，要有 PIN 才給。不綁開機狀態，因為更新系統會改變它。"""
+    sh("systemd-cryptenroll", *auth, "--tpm2-device=auto", "--tpm2-pcrs=", "--tpm2-with-pin=yes",
+       *(["--wipe-slot=tpm2"] if replace else []), part, env={"NEWPIN": pin, **(env or {})})
+
+
+def lock_disk(part, key, pin, *extra):
+    """把 part 變成加密區：復原金鑰和 TPM＋PIN 都能打開。"""
+    with tempfile.TemporaryDirectory(dir="/run") as d:    # /run 在記憶體裡，不會寫進硬碟
+        path = os.path.join(d, "key")
+        write(path, key, 0o600)
+        sh("cryptsetup", "-q", "luksFormat", "--type", "luks2", "--label", NAME, *extra, "--key-file", path, part)
+        enroll(part, pin, "--unlock-key-file=" + path)
+
+
+def probe(key, pin):
+    """先用記憶體裡的小檔案走一遍，確定安全晶片能用，才去動硬碟。"""
+    with tempfile.TemporaryDirectory(dir="/run") as d:
+        path, name = os.path.join(d, "probe"), NAME + "-probe"
+        with open(path, "wb") as f:
+            f.truncate(24 << 20)
+        lock_disk(path, key, pin, "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000")
+        try:
+            if not attach(path, pin, name):
+                raise Problem("安全晶片沒有接受這組 PIN，沒有更動任何資料。")
+        finally:
+            run("cryptsetup", "close", name)
+
+
+def bind(source, target, *options):
+    os.makedirs(target, exist_ok=True)
+    if not os.path.ismount(target):
+        sh("mount", "--bind", source, target)
+        if options:
+            sh("mount", "-o", "remount,bind," + ",".join(options), target)
+
+
+def mount():
+    os.makedirs(VAULT, mode=0o700, exist_ok=True)
+    if not os.path.ismount(VAULT):
+        run("e2fsck", "-p", MAPPER)      # 不正常關機後修復；掛載失敗才算錯誤
+        sh("mount", "-t", "ext4", "-o", "noatime,nodev,nosuid", MAPPER, VAULT)
+
+
+def activate():
+    """把加密區裡的個人資料放到原本的位置，再啟動要用到它們的服務。"""
+    mount()
+    user = pwd.getpwnam(USER)
+    for name in ("home", "data/files"):      # 不同版本的使用者編號可能不同
+        path = os.path.join(VAULT, name)
+        if os.path.isdir(path) and os.stat(path).st_uid != user.pw_uid:
+            sh("chown", "-R", f"{user.pw_uid}:{user.pw_gid}", path)
+    run("journalctl", "--relinquish-var")
+    bind(VAULT + "/home", HOME)
+    bind(VAULT + "/wifi", WIFI)
+    bind(VAULT + "/network", NETWORK)
+    bind(VAULT + "/journal", JOURNAL)
+    run("journalctl", "--flush")
+    run("nmcli", "connection", "reload")
+    write(OPEN, "")
+    run("systemctl", "--no-block", "restart", "surface-disk.service")
+
+
+def empty(path, keep=()):
+    for name in os.listdir(path) if os.path.isdir(path) else ():
+        if name not in keep:
+            full = os.path.join(path, name)
+            shutil.rmtree(full) if os.path.isdir(full) and not os.path.islink(full) else os.remove(full)
+
+
+def forget():
+    """刪除系統區裡沒加密的那一份。要在 activate() 之前，那時看到的才是系統區。"""
+    run("journalctl", "--relinquish-var")
+    empty(HOME, KEEP)
+    empty(NETWORK)
+    for path, mode in ((WIFI, 0o700), (JOURNAL, 0o755)):   # 連資料夾一起重建，裡面才不會留下檔名
+        shutil.rmtree(path, ignore_errors=True)
+        os.makedirs(path, mode)
+        os.chmod(path, mode)
+    for name in ("update-ready", "update-pending"):    # 另一個系統區等一下會清空
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(os.path.join(STATE, name))
+    os.sync()
+
+
+def scrub(first, last):
+    """蓋掉刪除後還留在硬碟裡的舊資料：另一個系統區，以及這個系統區的空白處。"""
+    span = last - first
+    progress(first, "正在清除另一個系統區的舊資料")
+    sh("/usr/local/sbin/surface-slot", "wipe")
+    progress(first + span * .5, "正在清除系統區裡的舊資料")
+    churn = os.path.join(STATE, "churn")
+    shutil.rmtree(churn, ignore_errors=True)
+    for i in range(40):        # 檔案系統的日誌會留下舊檔名；每個新資料夾都會寫一塊進去，寫滿就蓋掉了
+        os.makedirs(f"{churn}/{i}")
+        for j in range(1000):
+            os.mkdir(f"{churn}/{i}/{j}")
+        os.sync()
+    shutil.rmtree(churn)
+    os.sync()
+    path = os.path.join(STATE, "zero")
+    try:
+        with open(path, "wb", buffering=0) as f:
+            block = bytes(8 << 20)
+            while f.write(block) == len(block):
+                pass
+    except OSError:      # 寫到滿為止
+        pass
+    os.sync()
+    os.remove(path)
+    os.sync()
+    run("fstrim", "/")
+
+
+def zero(part, first, last):
+    """把整個分割區清成零。"""
+    size, at, step = int(sh("blockdev", "--getsize64", part)), 0, 4 << 30
+    while at < size:
+        length = min(step, size - at)
+        sh("blkdiscard", "-f", "-z", "-o", at, "-l", length, part)
+        at += length
+        progress(first + (last - first) * at / size, "正在清除資料碟的舊資料")
+    run("blkdiscard", "-f", part)
+
+
+def count_files(path):
+    count = size = 0
+    for folder, _, names in os.walk(path):
+        for name in names:
+            count += 1
+            with contextlib.suppress(OSError):
+                size += os.lstat(os.path.join(folder, name)).st_size
+    return count, size
+
+
+def tpm():
+    return os.path.exists("/dev/tpmrm0")
+
+
+def info(_):
+    d = disk()
+    try:
+        _, data, _, space = d.layout()
+    except d.Problem as e:
+        raise Problem(str(e)) from None
+    count, size = count_files(d.FILES) if data and os.path.ismount(d.MOUNT) else (0, 0)
+    return {"tpm": tpm(), "on": bool(mark()), "files": count, "size": size, "room": bool(data) or space >= d.MIN}
+
+
+def new_key(_):
+    return {"key": "".join(secrets.choice(LETTERS) for _ in range(24))}
+
+
+def busy():
+    for name, text in (("moonlight", "請先結束串流。"), ("firefox", "請先關閉瀏覽器。"), ("firefox-bin", "請先關閉瀏覽器。"),
+                       ("tmux: server", "終端機還開著，請先打開它並輸入 exit。")):
+        if run("pgrep", "-u", USER, "-x", name).returncode == 0:
+            return text
+    return ""
+
+
+def on_battery():
+    """沒接電源而且電量不到一半。"""
+    for name in os.listdir("/sys/class/power_supply") if os.path.isdir("/sys/class/power_supply") else ():
+        base = "/sys/class/power_supply/" + name
+        if name.startswith("BAT") and read(base + "/status").strip() == "Discharging":
+            return int(read(base + "/capacity").strip() or 0) < 50
+    return False
+
+
+def setup(ask):
+    pin, key = str(ask.get("pin")), tidy_key(ask.get("key"))
+    if not PIN.fullmatch(pin) or not KEY.fullmatch(key):
+        raise Problem("PIN 或復原金鑰的格式不正確。")
+    if mark():
+        raise Problem("已經加密了。")
+    if not tpm():
+        raise Problem("找不到安全晶片（TPM）。請到韌體設定（UEFI）的 Security 打開它。")
+    if busy() or on_battery():
+        raise Problem(busy() or "電量不到一半，請先接上電源。")
+    where = sh("/usr/local/sbin/surface-slot", "where").split()
+    if len(where) != 2 or where[0] != where[1]:
+        raise Problem("剛更新的版本還在確認中，請幾分鐘後再試。")
+    os.makedirs("/run/surface-update", exist_ok=True)
+    d = disk()
+    with open("/run/surface-update/lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Problem("正在下載或準備更新，請稍後再試。") from None
+        try:
+            _, data, _, _ = d.layout()
+            count = count_files(d.FILES)[0] if data and os.path.ismount(d.MOUNT) else 0
+            if count and not ask.get("erase"):
+                raise Problem("資料碟裡還有檔案，沒有更動。")
+            if d.opened()[0]:
+                raise Problem("主電腦還開著資料碟裡的檔案，請先關閉。")
+            progress(.02, "正在測試安全晶片")
+            probe(key, pin)
+            progress(.06, "正在準備資料碟")
+            sh("systemctl", "stop", "surface-disk.service")
+            if not data:
+                with contextlib.redirect_stdout(sys.stderr):
+                    d.create()
+                data = d.layout()[1]
+        except d.Problem as e:
+            raise Problem(str(e)) from None
+        part = "/dev/" + data
+        if os.path.ismount(d.MOUNT) or run("findmnt", "-n", part).returncode == 0:
+            raise Problem("資料碟還在使用中，請稍後再試。")
+        zero(part, .06, .45)
+        progress(.45, "正在建立加密區")
+        run("wipefs", "-qa", part)
+        lock_disk(part, key, pin, "--pbkdf-memory", "524288")   # 復原時也要用到這麼多記憶體，所以不用預設的 1 GB
+        if not attach(part, pin):
+            raise Problem("加密區沒有接受 PIN。個人資料沒有更動，請再試一次。")
+        progress(.5, "正在搬移個人資料")
+        sh("mkfs.ext4", "-q", "-F", "-L", NAME, "-m", "0", MAPPER)
+        mount()
+        for source, name in ((HOME, "home"), (WIFI, "wifi"), (NETWORK, "network"), (JOURNAL, "journal")):
+            sh("mkdir", "-p", source, VAULT)
+            sh("cp", "-a", source, f"{VAULT}/{name}")
+        os.makedirs(VAULT + "/data/files", exist_ok=True)
+        shutil.chown(VAULT + "/data/files", USER, USER)
+        write(VAULT + "/pin", pin_hash(pin), 0o600)
+        os.sync()
+        set_mark(sh("cryptsetup", "luksUUID", part).strip(), False)      # 從這裡開始，加密區才是正本
+        forget()
+        activate()
+        scrub(.55, .98)
+        set_mark(mark()["UUID"], True)
+    progress(1, "完成")
+    return {}
+
+
+def vault_part():
+    uuid = mark().get("UUID")
+    if not uuid:
+        raise Problem("還沒有加密。")
+    part = sh("blkid", "-U", uuid).strip()
+    if not part:
+        raise Problem("找不到加密區。")
+    return part
+
+
+def opened():
+    if mark().get("CLEAN") == "no":
+        forget()
+    activate()
+
+
+def finish():
+    """上次加密到一半就關機的話，解鎖後在背景把舊資料清完。"""
+    if mark().get("CLEAN") == "no" and os.path.exists(OPEN):
+        scrub(.55, .98)
+        set_mark(mark()["UUID"], True)
+
+
+def unlock(ask):
+    pin = str(ask.get("pin"))
+    if os.path.exists(OPEN):
+        return {}
+    if os.path.exists(MAPPER):      # 上次打開後沒有全部放好；PIN 還是要對
+        mount()
+        verify(ask)
+    else:
+        part = vault_part()
+        guarded(lambda: PIN.fullmatch(pin) and attach(part, pin))
+        mount()
+    if not pin_matches(pin, read(VAULT + "/pin")):
+        write(VAULT + "/pin", pin_hash(pin), 0o600)
+    opened()
+    return {}
+
+
+def recover(ask):
+    key, pin = tidy_key(ask.get("key")), str(ask.get("pin"))
+    if not PIN.fullmatch(pin):
+        raise Problem("PIN 要 6 到 12 個數字。")
+    part = vault_part()
+    guarded(lambda: KEY.fullmatch(key) and run("cryptsetup", "open", "--test-passphrase", "--key-file", "-", part, stdin=key).returncode == 0)
+    with tempfile.TemporaryDirectory(dir="/run") as d:
+        path = os.path.join(d, "key")
+        write(path, key, 0o600)
+        if not os.path.exists(MAPPER):
+            sh("cryptsetup", "open", "--allow-discards", "--key-file", path, part, NAME)
+        enroll(part, pin, "--unlock-key-file=" + path, replace=True)
+    mount()
+    write(VAULT + "/pin", pin_hash(pin), 0o600)
+    opened()
+    return {}
+
+
+def verify(ask):
+    guarded(lambda: pin_matches(str(ask.get("pin")), read(VAULT + "/pin")))
+    return {}
+
+
+def change(ask):
+    pin, new = str(ask.get("pin")), str(ask.get("new"))
+    if not PIN.fullmatch(new):
+        raise Problem("PIN 要 6 到 12 個數字。")
+    verify(ask)
+    enroll(vault_part(), new, "--unlock-tpm2-device=auto", env={"PIN": pin}, replace=True)
+    write(VAULT + "/pin", pin_hash(new), 0o600)
+    return {}
+
+
+ACTIONS = {"info": info, "key": new_key, "setup": setup, "unlock": unlock, "recover": recover, "verify": verify, "change": change}
+
+
+def main():
+    try:
+        ask = json.loads(sys.stdin.readline(4096))
+        action = ACTIONS[ask["do"]]
+    except (ValueError, KeyError, TypeError):
+        sys.exit("不認得的要求")
+    os.umask(0o022)
+    os.makedirs(RUN, exist_ok=True)
+    with open(RUN + "/lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(json.dumps({"ok": False, "text": "正在處理上一個要求，請稍後再試。"}, ensure_ascii=False), flush=True)
+            return
+        try:
+            answer = {"ok": True, **action(ask)}
+        except (Problem, OSError, subprocess.SubprocessError) as e:
+            print(f"{ask['do']}：{e}", file=sys.stderr)
+            answer = {"ok": False, "text": str(e), **getattr(e, "more", {})}
+            if ask["do"] == "unlock" and "wait" not in answer:   # 不是輸錯：surface-update confirm 會知道這一版解不開
+                write(TROUBLE, str(e))
+        with contextlib.suppress(BrokenPipeError):
+            print(json.dumps(answer, ensure_ascii=False), flush=True)
+        if answer["ok"] and ask["do"] in ("unlock", "recover"):
+            finish()
+
+
+if __name__ == "__main__":
+    main()

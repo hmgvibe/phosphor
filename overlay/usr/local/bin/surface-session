@@ -6,6 +6,7 @@ LOG="${XDG_STATE_HOME:-$HOME/.local/state}/moonlight.log"
 RUN="${XDG_RUNTIME_DIR:-/tmp}"
 CLI="$RUN/surface-cli-stream"    # 存在：目前是主畫面按鈕開的串流
 MANUAL="$RUN/surface-manual"       # 存在：使用者自己按電源鍵離開，不要自動連回去
+LOCKED="$RUN/surface-locked"       # 存在：畫面鎖著，離開串流後直接回到輸入 PIN 的畫面
 STATS="$RUN/surface-last-stream"   # 這次串流的秒數和 Moonlight 結束時的統計，surface-ui 會記成一筆成績
 BACK="$RUN/surface-back-to-gui"  # 存在：這次串流結束後要打開 Moonlight
 MOONLIGHT=${MOONLIGHT:-/opt/moonlight/AppRun}
@@ -51,7 +52,7 @@ case "${1:-}" in
     elif running; then
       : > "$MANUAL"
       # Moonlight 收到 INT 時，串流中只會結束串流；不在串流時才會關閉自己
-      if [ -e "$CLI" ]; then : > "$BACK"; fi
+      if [ -e "$CLI" ] && [ ! -e "$LOCKED" ]; then : > "$BACK"; fi
       pkill -INT -x moonlight || true
     else
       rm -f "$CLI" "$BACK"

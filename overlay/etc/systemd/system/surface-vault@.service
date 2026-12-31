@@ -1,0 +1,10 @@
+[Unit]
+Description=加密區的設定與解鎖
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/sbin/surface-vault
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStopSec=60

@@ -488,6 +488,123 @@ class Carry(unittest.TestCase):
             self.assertEqual((new / files[0]).read_text(), "2")
 
 
+    def test_encrypted(self):
+        """加密後，個人資料絕對不能複製到沒加密的系統區；加密的標記要帶過去，新版才會要求 PIN。"""
+        slot = (OVERLAY / "usr/local/sbin/surface-slot").as_posix()
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = pathlib.Path(tmp, "old"), pathlib.Path(tmp, "new")
+            (new / "home/display").mkdir(parents=True)
+            for f in ("home/display/.config/a", "home/display/.local/share/phosphor/b", "home/display/Downloads/c", "etc/phosphor-vault", "etc/machine-id",
+                      "etc/NetworkManager/system-connections/home.nmconnection", "var/lib/NetworkManager/seen-bssids"):
+                (old / f).parent.mkdir(parents=True, exist_ok=True)
+                (old / f).write_text("1")
+            r = subprocess.run([BASH, slot, "carry", "new", "old"], cwd=tmp, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(sorted(p.relative_to(new).as_posix() for p in new.rglob("*") if p.is_file()), ["etc/machine-id", "etc/phosphor-vault"])
+
+
+class VaultTest(unittest.TestCase):
+    def setUp(self):
+        for name in ("fcntl", "pwd"):      # Windows 沒有，這裡用不到
+            sys.modules.setdefault(name, types.ModuleType(name))
+        self.m = m = load_ui("../sbin/surface-vault")
+        self.ui = load_ui()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        m.MARK, m.OPEN, m.TRIES, m.VAULT, m.MAPPER = (os.path.join(self.dir, n) for n in ("mark", "open", "tries", "vault", "mapper"))
+        os.mkdir(m.VAULT)
+
+    def test_shared(self):
+        self.assertEqual(self.m.LETTERS, self.ui.KEY_LETTERS)
+        self.assertEqual((self.m.MARK == self.ui.VAULT_MARK, self.m.STATUS), (False, self.ui.VAULT_STATUS))
+        key = self.m.new_key(None)["key"]
+        self.assertTrue(self.m.KEY.fullmatch(key))
+        self.assertEqual(self.m.tidy_key("-".join(key[i:i + 4] for i in range(0, 24, 4)).upper() + " "), key)
+        self.assertNotEqual(key, self.m.new_key(None)["key"])
+
+    def test_pin(self):
+        for pin, good in (("123456", True), ("12345", False), ("1234567890123", False), ("12345a", False), ("１２３４５６", False)):
+            self.assertEqual(bool(self.m.PIN.fullmatch(pin)), good, pin)
+        for pin, weak in (("111111", True), ("123456", True), ("987654", True), ("135791", False), ("482913", False), ("112233", False)):
+            self.assertEqual(bool(self.ui.weak_pin(pin)), weak, pin)
+        saved = self.m.pin_hash("482913")
+        self.assertNotIn("482913", saved)
+        self.assertTrue(self.m.pin_matches("482913", saved + "\n"))
+        self.assertFalse(self.m.pin_matches("482914", saved))
+        self.assertFalse(self.m.pin_matches("482913", ""))      # 讀不到時不能當成正確
+
+    def test_limit(self):
+        """輸錯 5 次開始要等，越等越久；正確就重新計算，等待時就算正確也不行。"""
+        now = [100.0]
+        self.m.time = types.SimpleNamespace(monotonic=lambda: now[0])
+
+        def go(good):
+            try:
+                self.m.guarded(lambda: good)
+                return "ok"
+            except self.m.Problem as e:
+                return e.more["wait"]
+        self.assertEqual([go(False) for _ in range(5)], [0, 0, 0, 0, 30])
+        self.assertEqual(go(True), 30)
+        now[0] += 31
+        self.assertEqual(go(False), 60)
+        now[0] += 61
+        self.assertEqual([go(True), go(False)], ["ok", 0])
+        for _ in range(20):
+            now[0] += 1000
+            last = go(False)
+        self.assertEqual(last, 900)
+
+    def test_explain(self):
+        for text, kind in (("PIN querying disabled via 'headless' option.", "wrong"), ("Failed to unseal: No locks available\nPIN querying disabled", "locked"),
+                           ("TPM2 device is in dictionary attack lockout mode.", "locked"), ("No TPM2 hardware discovered", "other")):
+            self.assertEqual(self.m.explain(text), kind)
+
+    def test_unlock(self):
+        """加密區打開過但沒放好時，仍然要對 PIN；PIN 錯了不能放行。"""
+        m, calls = self.m, []
+        m.mount = m.opened = lambda: calls.append(1)
+        m.vault_part = lambda: "part"
+        m.attach = lambda part, pin: pin == "482913"
+        with self.assertRaises(m.Problem):
+            m.unlock({"pin": "482914"})
+        self.assertEqual(calls, [])
+        self.assertEqual(m.unlock({"pin": "482913"}), {})
+        pathlib.Path(m.MAPPER).write_text("")
+        calls.clear()
+        for bad in ("482914", "", None):
+            with self.assertRaises(m.Problem):
+                m.unlock({"pin": bad})
+        self.assertEqual(len(calls), 3)          # 只掛載來核對，沒有放行
+        self.assertEqual(m.unlock({"pin": "482913"}), {})
+
+    def test_setup_refuses(self):
+        """條件不對時，什麼都不能動。"""
+        m = self.m
+        m.run = m.sh = lambda *a, **k: self.fail(a)
+        good = {"pin": "482913", "key": "a" * 24}
+        m.tpm = lambda: False
+        for ask, text in ((good | {"pin": "1"}, "格式"), (good | {"key": "a"}, "格式"), (good, "TPM")):
+            with self.assertRaisesRegex(m.Problem, text):
+                m.setup(ask)
+        pathlib.Path(m.MARK).write_text("UUID=1\nCLEAN=no\n")
+        with self.assertRaisesRegex(m.Problem, "已經加密"):
+            m.setup(good)
+        self.assertEqual(m.mark(), {"UUID": "1", "CLEAN": "no"})
+
+    def test_states(self):
+        ui = self.ui
+        ui.VAULT_MARK, ui.VAULT_OPEN = self.m.MARK, self.m.OPEN
+        self.assertEqual(ui.vault_state(), "off")
+        pathlib.Path(self.m.MARK).write_text("")
+        self.assertEqual(ui.vault_state(), "locked")
+        pathlib.Path(self.m.OPEN).write_text("")
+        self.assertEqual(ui.vault_state(), "open")
+        self.assertEqual(ui.vault_progress('{"part": 0.5, "text": "a"}'), (.5, "a"))
+        self.assertEqual(ui.vault_progress("{"), (0, ""))
+
+
 class Browser(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

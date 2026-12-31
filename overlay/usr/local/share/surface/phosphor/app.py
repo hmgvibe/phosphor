@@ -1,4 +1,5 @@
 """程式本身：啟動、換頁和背景工作。"""
+import os
 import pathlib
 import signal
 import threading
@@ -15,11 +16,12 @@ from .network import Network
 from .selfcheck import SelfCheck
 from .storage import Storage
 from .system import System
+from .vault import Vault
 
 STYLE = pathlib.Path(__file__).with_name("style.css")
 
 
-class App(Home, Network, System, Storage, Camera, SelfCheck, Link, Floats, Gtk.Application):
+class App(Home, Network, System, Storage, Camera, SelfCheck, Link, Floats, Vault, Gtk.Application):
     def __init__(self):
         super().__init__(application_id="tw.surface.display", flags=Gio.ApplicationFlags.FLAGS_NONE)
         self.live = None  # 主畫面上會更新的文字；不在主畫面時是 None
@@ -48,6 +50,7 @@ class App(Home, Network, System, Storage, Camera, SelfCheck, Link, Floats, Gtk.A
         self.alert = core.BatteryAlert()
         self.empty = 0      # 連續幾次讀到電量耗盡
         self.asked = 0      # 這個時間以前再按一次更新，就不再提醒檔案使用中
+        self.locked = core.vault_state() == "open" and os.path.exists(core.LOCKED_FILE)   # 熄屏後鎖著；開機後還沒解鎖不算在這裡
         self.trail = []     # 從主畫面走到目前頁面的路，用來決定換頁動畫的方向
         self.floats = {}    # 浮在所有畫面上的提示：battery、brightness
 

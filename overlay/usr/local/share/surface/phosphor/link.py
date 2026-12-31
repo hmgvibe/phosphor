@@ -54,11 +54,17 @@ class Link:
                                 core.read_line(core.AUTO_FILE) != "off", free)
         if self.mode() == "browser" and action:   # 瀏覽器開著：只關背光，不關閉它；播影片時不會走到這裡
             on = "off" if action == "blank" else "on"
+            if action == "blank":
+                self.lock()
+                if self.locked:      # 用鎖定畫面蓋住；解鎖後再回到原本的地方
+                    self.home()
+                    self.background(lambda: core.run(["swaymsg", "-q", "workspace number 1"]), lambda _: None)
             self.background(lambda: core.run(["surface-brightness", on]), lambda _: None)
         elif action == "blank":
             if self.busy:
                 self.lost = True
                 self.background(lambda: core.run(["surface-session", "stop"]), lambda _: None)
+            self.lock()
             self.live = None
             self.stop_camera()
             self.trail = []

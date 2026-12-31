@@ -36,6 +36,11 @@ IDLE_FILE = os.path.join(RUN_DIR, "surface-idle")        # swayidle：5 秒沒�
 CLI_FILE = os.path.join(RUN_DIR, "surface-cli-stream")   # surface-session：主畫面開的串流正在跑
 STATS_FILE = os.path.join(RUN_DIR, "surface-last-stream")   # surface-session：剛結束的串流
 MANUAL_FILE = os.path.join(RUN_DIR, "surface-manual")    # surface-session：使用者自己離開
+LOCK_FILE = os.path.join(CONF, "lock")  # 內容是 off 時，熄屏後不用輸入 PIN
+LOCKED_FILE = os.path.join(RUN_DIR, "surface-locked")   # 存在：熄屏後鎖著，要輸入 PIN
+VAULT_MARK, VAULT_OPEN, VAULT_STATUS, VAULT_SOCKET = (   # 由 surface-vault 建立：已加密、已解鎖、加密進度、溝通的管道
+    "/etc/phosphor-vault", "/run/surface-vault/open", "/run/surface-vault/status", "/run/surface-vault.sock")
+KEY_LETTERS = "abcdefghjkmnpqrstuvwxyz23456789"   # 復原金鑰用的字，和 surface-vault 一致
 SELFTEST_FILE = os.path.join(CONF, "selftest")  # 上次自我檢查：版本、時間、結果
 LOG_FILE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "moonlight.log")
 
@@ -53,6 +58,42 @@ CAMERA_LIVE = os.path.join(RUN_DIR, "surface-camera-live")  # 存在：正在傳
 # 前面的不能用就自動換下一個。1280x720 以下會換成感光元件的低解析度模式，實測 640x480 會爆閃，所以不提供
 CAMERA_SIZES = [(1920, 1080), (1296, 972)]
 CAMERA_COLORS = [("標準", 1.0), ("鮮豔", 1.3), ("更鮮豔", 1.6)]  # 色彩校正之後再乘上的飽和度
+
+
+def vault_state():
+    """off 沒有加密、locked 等著輸入 PIN、open 已解鎖。"""
+    return "off" if not os.path.exists(VAULT_MARK) else "open" if os.path.exists(VAULT_OPEN) else "locked"
+
+
+def vault_ask(what, **more):
+    """請 surface-vault 做一件事，回傳它的答覆。加密要幾分鐘，所以不設時限。"""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(VAULT_SOCKET)
+            s.sendall(json.dumps({"do": what, **more}).encode() + b"\n")
+            got = b""
+            while not got.endswith(b"\n") and (part := s.recv(4096)):
+                got += part
+        answer = json.loads(got)
+        return answer if isinstance(answer, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {"ok": False, "text": "加密服務沒有回應，請重新開機再試。"}
+
+
+def vault_progress(text):
+    try:
+        got = json.loads(text)
+        return min(1, max(0, float(got["part"]))), str(got["text"])
+    except (ValueError, KeyError, TypeError):
+        return 0, ""
+
+
+def weak_pin(pin):
+    """太好猜的 PIN 回傳說明，可以用就回傳空字串。"""
+    steps = {int(b) - int(a) for a, b in zip(pin, pin[1:])}
+    if len(steps) == 1 and steps <= {0, 1, -1} or len(set(pin)) == 1:
+        return "太好猜了，不要用重複或連續的數字。"
+    return ""
 
 
 def camera_order(names):
@@ -272,6 +313,8 @@ def disk_map(text, usage=space):
                 gap(start)
                 at = start + size
                 name, mounts = p.get("partlabel") or "", p.get("mountpoints") or []
+                inside = p.get("children") or []      # 加密的分割區，掛載點在裡面那一層
+                mounts = mounts + [m for c in inside for m in c.get("mountpoints") or []]
                 kind, title, note, used = "other", name or p["name"], size_text(size), 0
                 if name == "phosphor-esp":
                     kind, title = "boot", "開機"
@@ -282,7 +325,7 @@ def disk_map(text, usage=space):
                 elif name in ("phosphor-a", "phosphor-b"):
                     kind, title, note = "spare", "備用系統", f"{size_text(size)}，更新時使用"
                 elif name == "phosphor-data":
-                    kind, title = "data", "資料碟"
+                    kind, title = "data", "資料碟（已加密）" if inside else "資料碟"
                     got = usage("/srv/surface") if "/srv/surface" in mounts else None
                     if got:
                         used, note = got[0] / max(1, sum(got)), f"已用 {size_text(got[0])}，剩 {size_text(got[1])}"

@@ -21,6 +21,14 @@ kmod
 procps
 ca-certificates
 openssl
+# 開機 PIN 與硬碟加密：LUKS2，鑰匙由安全晶片（TPM）保管
+cryptsetup-bin
+dmsetup
+systemd-cryptsetup
+libtss2-esys-3.0.2-0t64
+libtss2-mu-4.0.1-0t64
+libtss2-rc0t64
+libtss2-tcti-device0t64
 # 備用核心：Secure Boot 還沒匯入金鑰時用它開機
 linux-image-amd64
 mokutil

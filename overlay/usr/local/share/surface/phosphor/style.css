@@ -31,6 +31,9 @@ button.icon { min-width: 112px; min-height: 112px; padding: 0; border-radius: 56
 .thumb.at3 { transform: translateX(597px); }
 .side button.go { min-height: 168px; border-radius: 84px; font-size: 54px; }
 .state { font-size: 38px; color: #9aa7b4; }
+.key.pad { min-width: 232px; }
+.pin { font-size: 64px; min-height: 100px; letter-spacing: 12px; color: #e8ecf0; }
+.code { font-size: 88px; letter-spacing: 10px; padding: 36px 56px; border-radius: 28px; background: #181e25; color: #e8ecf0; }
 button.auto { min-height: 84px; padding: 0 20px 0 32px; border-radius: 42px; font-size: 34px; color: #9aa7b4; }
 button.auto:checked { background: #1c2c47; color: #e8ecf0; }
 .track { min-width: 84px; min-height: 48px; border-radius: 24px; background: #3d4a57; }

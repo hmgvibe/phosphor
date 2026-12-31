@@ -20,6 +20,9 @@ class Home:
 
     # 主畫面：左邊是狀態和時鐘，右邊整面是連線區；其餘功能都在菜單
     def home(self):
+        if self.needs_pin():
+            self.lock_page()
+            return
         self.stop_camera()
         self.up = self.home
         live = {"clock": label("", "clock", xalign=0), "date": label("", "date", xalign=0),
@@ -120,6 +123,8 @@ class Home:
             b.connect("toggled", lambda w, value=value: w.get_active() and core.write_line(core.PORTRAIT_FILE, value))
             bar.append(b)
         bars.insert(1, bar)
+        if os.path.exists(core.INSTALLED):
+            bars.append(self.vault_bar())
         self.page("菜單", grid, *bars, back=self.home)
         items[0].grab_focus()
 

@@ -251,6 +251,8 @@ for n in check install1 install2 install3 install4 install5 installed disk notic
   if [ -s "$W/$n.ppm" ]; then pnmtopng "$W/$n.ppm" > "$OUT/$n.png"; fi
 done
 
+if [ -n "${KEEP:-}" ]; then mv "$W/nvme.img" "$KEEP"; fi   # 留給 vault-test.sh 接著用
+
 bad=0
 check() { grep -qE "^$2" <(tr -d '\r' < "$OUT/$1.txt") || { echo "沒有通過：$1 $2" >&2; bad=1; }; }
 check install 'root=/dev/sd'

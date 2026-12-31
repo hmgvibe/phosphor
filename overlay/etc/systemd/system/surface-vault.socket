@@ -1,0 +1,13 @@
+[Unit]
+Description=加密區的設定與解鎖（只有畫面能連）
+ConditionPathExists=/etc/phosphor-installed
+
+[Socket]
+ListenStream=/run/surface-vault.sock
+SocketUser=display
+SocketMode=0600
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

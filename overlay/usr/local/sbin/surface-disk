@@ -15,6 +15,7 @@ RUN = "/run/surface-disk"
 ERROR = "/run/surface-disk-error"  # 建立失敗的原因，給主畫面顯示
 BLOCK = "/sys/class/block"
 OPENED = "/proc/fs/ksmbd/files"
+VAULT_MARK, VAULT_OPEN, VAULT_DATA = "/etc/phosphor-vault", "/run/surface-vault/open", "/run/vault/data"   # 加密後，資料碟在加密區裡
 BEFORE = "/var/lib/surface/partitions-before"
 LINUX = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
 MIB = 1 << 20
@@ -187,12 +188,18 @@ def serve():
     if not data:
         print("還沒有資料碟")
         return
-    part = "/dev/" + data
+    part, vault = "/dev/" + data, os.path.exists(VAULT_MARK)
+    if vault and not os.path.exists(VAULT_OPEN):
+        print("還沒有輸入 PIN")      # 解鎖後 surface-vault 會再啟動一次
+        return
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     os.makedirs(MOUNT, exist_ok=True)
     server = None
     try:
-        if not os.path.ismount(MOUNT):
+        if vault and not os.path.ismount(MOUNT):
+            sh("mount", "--bind", VAULT_DATA, MOUNT)
+            sh("mount", "-o", "remount,bind,noatime,nodev,nosuid,noexec", MOUNT)
+        elif not os.path.ismount(MOUNT):
             subprocess.run(["e2fsck", "-p", part])   # 不正常關機後修復；掛載失敗才算錯誤
             sh("mount", "-t", "ext4", "-o", "noatime,nodev,nosuid,noexec", part, MOUNT)
         os.makedirs(FILES, exist_ok=True)

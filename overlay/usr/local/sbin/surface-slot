@@ -6,6 +6,7 @@
 #       surface-slot where                                                      顯示「目前 預設 試用」
 #       surface-slot stage 更新檔.tar.zst                                        把更新寫進另一區，還不會使用
 #       surface-slot try                                                         下次開機試用另一區
+#       surface-slot wipe                                                        把另一區清成空的（加密時，舊資料不能留在那裡）
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8
 INSTALLED=${INSTALLED:-/etc/phosphor-installed}
@@ -87,9 +88,12 @@ locate() { # 目前在哪一區
 CARRY=(etc/machine-id etc/NetworkManager/system-connections var/lib/NetworkManager home/display/.config
   usr/lib/firmware/intel/ipu/ipu4p_fw.bin home/display/.local/share/phosphor home/display/Downloads
   home/display/.local/state/wireplumber)
+# 加密後，個人資料都在加密區，兩個系統區共用；絕對不能複製到沒加密的系統區
+VAULT_CARRY=(etc/machine-id etc/phosphor-vault usr/lib/firmware/intel/ipu/ipu4p_fw.bin)
 
 carry() { # 從目前的系統（或 $2）複製到新的系統 $1
   local new=$1 old=${2:-} item need=0 free size
+  if [ -e "$old/etc/phosphor-vault" ]; then CARRY=("${VAULT_CARRY[@]}"); fi
   for item in "${CARRY[@]}"; do
     rm -rf "${new:?}/$item"
     [ -e "$old/$item" ] || continue
@@ -160,6 +164,18 @@ try() { # 準備好之後可能過了好幾天才更新，所以再帶一次最�
   write_env "$ENVFILE" "$here" "$other"
 }
 
+wipe() {
+  local target part
+  locate
+  [ "$(value slot "$ENVFILE")" = "$here" ] || die "剛更新的版本還在確認中，請幾分鐘後再試。"
+  find_other
+  write_env "$ENVFILE" "$here" ""
+  blkdiscard -f -z "$target"
+  blkdiscard -f "$target" 2>/dev/null || true
+  mkfs.ext4 -q -F -L surface-root -U "$other_uuid" -m 1 -O ^metadata_csum_seed,^orphan_file "$target"
+  udevadm settle || true
+}
+
 case "${1:-}" in
   write) write_slot "${@:2}" ;;
   esp) write_esp "${@:2}" ;;
@@ -167,6 +183,7 @@ case "${1:-}" in
   where) locate; echo "$here $(value slot "$ENVFILE") $(value try "$ENVFILE")" ;;
   stage) stage "$2" ;;
   try) try ;;
+  wipe) wipe ;;
   carry) carry "$2" "$3" ;;   # 只給測試用
-  *) sed -n '3,8p' "$0"; exit 2 ;;
+  *) sed -n '3,9p' "$0"; exit 2 ;;
 esac
