@@ -40,8 +40,8 @@ for f in usr/local/bin/surface-browser usr/local/bin/surface-keyboard usr/local/
   usr/local/share/surface/rime/{default.yaml,luna_pinyin.schema.yaml}; do need "$f"; done
 # 開機 PIN 與加密。這個檔案一存在就代表已經加密，映像裡不能有
 for f in usr/local/sbin/surface-vault usr/bin/systemd-cryptsetup usr/bin/systemd-cryptenroll usr/sbin/cryptsetup \
-  usr/lib/x86_64-linux-gnu/{libtss2-esys.so.0,libtss2-rc.so.0,libtss2-mu.so.0,libtss2-tcti-device.so.0} \
-  etc/systemd/system/sockets.target.wants/surface-vault.socket; do need "$f"; done
+  usr/lib/x86_64-linux-gnu/{libtss2-esys.so.0,libtss2-rc.so.0,libtss2-mu.so.0,libtss2-tcti-device.so.0}; do need "$f"; done
+[ -L "$R/etc/systemd/system/sockets.target.wants/surface-vault.socket" ] || { echo "  沒有啟用 surface-vault.socket" >&2; fail=1; }
 ls "$R"/lib/modules/*surface*/kernel/drivers/md/dm-crypt.ko* >/dev/null 2>&1 || { echo "  缺加密的核心模組" >&2; fail=1; }
 [ ! -e "$R/etc/phosphor-vault" ] || { echo "  映像不能標示成已加密" >&2; fail=1; }
 # 檔案頁和終端機
