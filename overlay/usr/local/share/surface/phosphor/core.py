@@ -28,17 +28,22 @@ AUTO_FILE = os.path.join(CONF, "auto")  # 內容是 off 時不自動連線
 MOTION_FILE = os.path.join(CONF, "motion")  # 內容是 off 時不播放介面動畫
 CAMERA_FILE = os.path.join(CONF, "camera")  # 傳到主電腦要用的鏡頭和色彩，例如 CAMF 0
 BRIGHTNESS_FILE = os.path.join(CONF, "brightness")  # surface-brightness 存的「亮度 最大值」
+PORTRAIT_FILE = os.path.join(CONF, "portrait")  # 串流時直放：90 或 270 度；沒有或 off 是橫放
+STREAMS_FILE = os.path.join(CONF, "streams")  # 每次串流的成績，一行一次
 SHARE_FILE = os.path.join(CONF, "camera-share")  # 內容是 on 時可以傳到主電腦
 RUN_DIR = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 IDLE_FILE = os.path.join(RUN_DIR, "surface-idle")        # swayidle：5 秒沒有操作
 CLI_FILE = os.path.join(RUN_DIR, "surface-cli-stream")   # surface-session：主畫面開的串流正在跑
+STATS_FILE = os.path.join(RUN_DIR, "surface-last-stream")   # surface-session：剛結束的串流
 MANUAL_FILE = os.path.join(RUN_DIR, "surface-manual")    # surface-session：使用者自己離開
+SELFTEST_FILE = os.path.join(CONF, "selftest")  # 上次自我檢查：版本、時間、結果
 LOG_FILE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "moonlight.log")
 
 # 代號、名稱、說明。實際參數在 surface-session，tests/test_static.py 會核對兩邊一致。
 QUALITY = [
     ("wifi", "省頻寬", "1824 × 1216　15 Mbps"),
     ("full", "全解析度", "2736 × 1824　40 Mbps"),
+    ("text", "文字", "2736 × 1824　4:4:4　每秒 30 幀　40 Mbps"),
     ("full444", "最清晰", "2736 × 1824　4:4:4　80 Mbps"),
 ]
 
@@ -524,12 +529,144 @@ def stream_state(path=None):
     return "ok" if "Received first video packet" in log else "starting"
 
 
+# 畫質不夠順時建議改用哪一檔
+EASIER = {"full444": "text", "text": "wifi", "full": "wifi"}
+
+
+def stream_record(text, quality, lost, when=None):
+    """surface-session 留下的秒數和統計 → 一筆成績。沒有統計（還沒有畫面就結束）是 None。"""
+    seconds, _, log = text.partition("\n")
+    part = log.rpartition("Global video stats")[2] if "Global video stats" in log else ""
+
+    def value(name):
+        m = re.search(re.escape(name) + r": ([0-9.]+)", part)
+        return float(m[1]) if m else None
+    network, jitter = value("Frames dropped by your network connection"), value("Frames dropped due to network jitter")
+    if network is None or jitter is None or not seconds.strip().isdigit():
+        return None
+    return {"at": time.strftime("%Y-%m-%d %H:%M", time.localtime(when)), "quality": quality, "seconds": int(seconds), "lost": bool(lost),
+            "network": network, "jitter": jitter, "latency": value("Average network latency"), "decode": value("Average decoding time")}
+
+
+def read_streams(path=None):
+    out = []
+    try:
+        with open(path or STREAMS_FILE, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    out.append({**r, "seconds": int(r["seconds"]), "network": float(r["network"]), "jitter": float(r["jitter"])})
+                except (ValueError, KeyError, TypeError):
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def save_stream(record, path=None, keep=200):
+    lines = [json.dumps(r, ensure_ascii=False) for r in (read_streams(path) + [record])[-keep:]]
+    write_line(path or STREAMS_FILE, "\n".join(lines))
+
+
+def quality_name(key):
+    return next((name for k, name, _ in QUALITY if k == key), key)
+
+
+def stream_text(r):
+    """一筆成績 → (標題, 說明)。"""
+    minutes = r["seconds"] // 60
+    length = f"{minutes // 60} 小時 {minutes % 60} 分" if minutes >= 60 else f"{minutes} 分鐘" if minutes else f"{r['seconds']} 秒"
+    note = [f"少顯示 {r['network'] + r['jitter']:.1f}%"]
+    if r.get("latency") is not None:
+        note.append(f"延遲 {r['latency']:.0f} ms")
+    if r.get("lost"):
+        note.append("中途斷線")
+    return f"{r.get('at', '')}　{quality_name(r.get('quality', ''))}　{length}", "　".join(note)
+
+
+def stream_advice(r):
+    """太多畫面沒有顯示出來時的建議；很短的串流不準，不提。"""
+    bad = r["network"] + r["jitter"] if r else 0
+    if not r or r["seconds"] < 60 or bad < 3:
+        return ""
+    easier = EASIER.get(r["quality"])
+    return f"上次有 {bad:.1f}% 的畫面沒有顯示出來，" + (
+        f"改用「{quality_name(easier)}」會比較順。" if easier else "靠近路由器或改用網路線會比較順。")
+
+
+def frame_problem(data, width, height):
+    """鏡頭拍到的一張 RGBA 影像有沒有內容。回傳問題，正常是空字串。"""
+    if len(data) < width * height * 4 or not width:
+        return "影像不完整"
+    step = max(4, len(data) // 4 // 4000 * 4)   # 平均取約四千點
+    light = [(data[i] + data[i + 1] + data[i + 2]) / 3 for i in range(0, len(data) - 3, step)]
+    average = sum(light) / len(light)
+    if average < 6:
+        return "畫面全黑，鏡頭可能被遮住"
+    return "" if sum(abs(x - average) for x in light) / len(light) > 1.5 else "畫面沒有內容"
+
+
+def touch_problem(offsets, limit=60):
+    """每次點擊和目標中心的距離（像素；None 是略過）→ (問題, 說明)。"""
+    done = [d for d in offsets if d is not None]
+    note = f"最多偏 {max(done):.0f} 像素" if done else ""
+    if len(done) < len(offsets):
+        return f"{len(offsets) - len(done)} 個位置點不到", note
+    return ("位置不準" if max(done) > limit else ""), note
+
+
+def read_selftest():
+    try:
+        got = json.loads(read_line(SELFTEST_FILE))
+        return {"version": str(got["version"]), "at": str(got["at"]), "items": [(bool(a), str(b), str(c)) for a, b, c in got["items"]]}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def selftest_text(got):
+    if not got:
+        return "還沒做過"
+    return f"版本 {got['version']}　{got['at']}\n" + "\n".join(f"[{'通過' if ok else '問題'}] {name}　{note}".rstrip() for ok, name, note in got["items"])
+
+
+REPORT = "Phosphor 回報"
+
+
+def report_text(when=None):
+    """查問題用的紀錄，全部放在一個文字檔。網址後面的參數不寫進去。"""
+    parts = [("版本", read_line("/etc/phosphor-version") or "?"), ("系統檢查", run(["surface-check"])[1]),
+             ("自我檢查", selftest_text(read_selftest())),
+             ("串流成績", "\n".join("　".join(stream_text(r)) for r in read_streams()[-20:]) or "沒有"),
+             ("設定", "\n".join(f"{n}：{read_line(os.path.join(CONF, n)) or '預設'}" for n in ("quality", "portrait", "auto", "motion", "update"))),
+             ("更新", read_line(UPDATE_STATUS) or "沒有"), ("硬碟", read_line(DISK_STATUS) or "沒有"),
+             ("沒有正常執行的服務", run(["systemctl", "--failed", "--no-legend", "--plain"])[1] or "沒有"),
+             ("系統警告", run(["journalctl", "-b", "-p", "warning", "-n", "80", "--no-pager"])[1])]
+    state = os.path.dirname(LOG_FILE)
+    parts += [(name, log_tail(os.path.join(state, name), 60)) for name in ("moonlight.log", "sway.log", "libcamera.log")]
+    text = "\n\n".join(f"== {title}\n{body}" for title, body in parts)
+    head = time.strftime("%Y-%m-%d %H:%M", time.localtime(when)) + "　可能含有網路和裝置名稱，不要公開張貼。\n\n"
+    return head + re.sub(r"(https?://[^\s?\"']+)\?[^\s\"']*", r"\1?…", text) + "\n"
+
+
+def save_report(home=None, when=None):
+    """存到第一個可以瀏覽的位置（有資料碟就是資料碟，主電腦看得到）。回傳 (是否成功, 說明)。"""
+    name, folder = files.places(home or os.path.expanduser("~"))[0]
+    title = REPORT + time.strftime(" %Y-%m-%d %H%M", time.localtime(when)) + ".txt"
+    try:
+        with open(os.path.join(folder, title), "w", encoding="utf-8", newline="\r\n") as f:   # 主電腦是 Windows
+            f.write(report_text(when))
+    except OSError as e:
+        return False, f"沒有存下來：{e.strerror}"
+    return True, f"已存到「{name}」：{title}"
+
+
 class Auto:
     """決定何時自動連線、熄屏和喚醒。只做判斷，不碰畫面，所以能直接測試。時間單位是秒。"""
     BLANK_AFTER = 600   # 沒有串流也沒有操作多久後熄屏
     START_LIMIT = 45    # 開始串流多久還沒有畫面就算失敗
-    TRIES = 3           # 連續失敗幾次後停止自動重試
+    TRIES = 3           # 連續失敗幾次後，改成久一點才試一次
     RETRY = 10
+    LATER = 300
     MISSES = 3          # 連續幾次找不到才算離線，避免 Wi-Fi 偶爾漏一次就誤判
 
     def __init__(self):
@@ -541,14 +678,16 @@ class Auto:
     def step(self, now, online, idle, mode, enabled, free):
         """mode：None、stream、gui 或 browser。idle：沒有操作的秒數。free：畫面閒著，可以自動連線。
 
-        回傳 connect、blank、wake 或 None。
+        回傳 connect、blank、wake、try 或 None。try 是熄屏時久久試一次，有畫面才亮屏，免得半夜一直亮。
         """
         self.misses = 0 if online else self.misses + 1
         if self.online and self.misses < self.MISSES:
             online = True
         if online and not self.online:   # 主電腦剛上線
             self.hold, self.tries, self.next_try = False, 0, now
-        if self.since is None or (online, mode) != (self.online, self.mode):
+        # 久久試一次的連線不算操作，否則每次都重新計時，永遠不會熄屏
+        late = online == self.online and self.tries > self.TRIES
+        if self.since is None or (online, mode) != (self.online, self.mode) and not late:
             self.since = now
         self.online, self.mode = online, mode
 
@@ -559,8 +698,10 @@ class Auto:
             return "wake"
         quiet = min(now - self.since, idle) >= self.BLANK_AFTER
         if mode is None and online and enabled and not self.hold \
-                and self.tries < self.TRIES and now >= self.next_try and (free or self.blank or self.eager):
+                and now >= self.next_try and (free or self.blank or self.eager):
             self.tries += 1
+            if self.blank and self.tries > self.TRIES:
+                return "try"
             self.blank = self.eager = False
             return "connect"
         # Moonlight 開著而主電腦在線時可能正在串流，不要熄屏
@@ -577,7 +718,7 @@ class Auto:
         """連線結束。retry：意外中斷，要自動重試；否則等主電腦重新上線或熄屏後再碰一下。"""
         if lasted >= 60:
             self.tries = 0
-        self.next_try = now + self.RETRY
+        self.next_try = now + (self.RETRY if self.tries < self.TRIES else self.LATER)
         self.hold = not retry
 
 

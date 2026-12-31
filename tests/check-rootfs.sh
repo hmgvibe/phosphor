@@ -40,7 +40,7 @@ for f in usr/local/bin/surface-browser usr/local/bin/surface-keyboard usr/local/
   usr/local/share/surface/rime/{default.yaml,luna_pinyin.schema.yaml}; do need "$f"; done
 # 檔案頁和終端機
 for f in usr/bin/foot usr/bin/tmux etc/xdg/foot/phosphor.ini etc/phosphor-tmux.conf usr/local/bin/surface-terminal \
-  usr/local/sbin/surface-usb usr/local/share/surface/files.py usr/local/share/surface/phosphor/{core,widgets,app,home,link,network,system,storage,camera,floats}.py usr/local/share/surface/phosphor/style.css etc/systemd/system/surface-usb-{mount,eject}.service; do need "$f"; done
+  usr/local/sbin/surface-usb usr/local/share/surface/files.py usr/local/share/surface/phosphor/{core,widgets,app,home,link,network,system,storage,camera,floats,selfcheck}.py usr/local/share/surface/phosphor/style.css etc/systemd/system/surface-usb-{mount,eject}.service; do need "$f"; done
 for m in exfat/exfat ntfs3/ntfs3; do
   ls "$R"/lib/modules/*surface*/kernel/fs/$m.ko* >/dev/null 2>&1 || { echo "  缺隨身碟格式的核心模組 $m" >&2; fail=1; }
 done
@@ -82,6 +82,7 @@ done
 first=$(grep -m1 '^menuentry' "$R/boot/grub/grub.cfg")
 case $first in *surface*) ;; *) echo "  預設核心不是 surface：$first" >&2; fail=1 ;; esac
 grep -q "$(cat "$R/etc/surface-root-uuid")" "$R/etc/fstab" || { echo "  fstab 的 UUID 不符" >&2; fail=1; }
+[ -s "$R/etc/phosphor-update.pub" ] && [ -x "$R/usr/bin/openssl" ] || { echo "  沒有更新簽章的公鑰或 openssl；先執行 python tools/sign-release.py init" >&2; fail=1; }
 [ -x "$R/usr/local/bin/surface-ui" ] || { echo "  surface-ui 不能執行" >&2; fail=1; }
 missing=$(chroot "$R" ldd /opt/moonlight/usr/bin/moonlight 2>/dev/null | grep 'not found')
 [ -z "$missing" ] || { echo "  Moonlight 缺函式庫：$missing" >&2; fail=1; }

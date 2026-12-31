@@ -12,13 +12,14 @@ from .floats import Floats
 from .home import Home
 from .link import Link
 from .network import Network
+from .selfcheck import SelfCheck
 from .storage import Storage
 from .system import System
 
 STYLE = pathlib.Path(__file__).with_name("style.css")
 
 
-class App(Home, Network, System, Storage, Camera, Link, Floats, Gtk.Application):
+class App(Home, Network, System, Storage, Camera, SelfCheck, Link, Floats, Gtk.Application):
     def __init__(self):
         super().__init__(application_id="tw.surface.display", flags=Gio.ApplicationFlags.FLAGS_NONE)
         self.live = None  # 主畫面上會更新的文字；不在主畫面時是 None
@@ -28,6 +29,7 @@ class App(Home, Network, System, Storage, Camera, Link, Floats, Gtk.Application)
         self.kind = None  # 最近一次連線的種類：stream、open、pair
         self.lost = False  # 這次連線是意外中斷，由程式收掉的
         self.started_at = 0
+        self.dark = False  # 熄屏時正在試著連線
         self.auto = core.Auto()
         self.beat = 0
         self.adding = False      # 正在安裝或移除瀏覽器
@@ -42,6 +44,7 @@ class App(Home, Network, System, Storage, Camera, Link, Floats, Gtk.Application)
         self.idle_since = None
         self.probing = False
         self.camera = None  # 鏡頭頁開著時的狀態
+        self.checking = None  # 自我檢查正在拍攝
         self.alert = core.BatteryAlert()
         self.empty = 0      # 連續幾次讀到電量耗盡
         self.asked = 0      # 這個時間以前再按一次更新，就不再提醒檔案使用中

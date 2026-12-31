@@ -57,10 +57,13 @@ class Network:
 
     # 主電腦
     def host_page(self):
+        def moonlight():
+            self.home()   # 連線狀態顯示在主畫面，離開 Moonlight 後也回到那裡
+            self.session("open")
         again = button("重新搜尋", self.host_page, "main")
         self.page("主電腦", self.finder(6),
                   label("選好後會開始配對，請在主電腦的 Apollo 輸入畫面上的 PIN。已配對過會直接結束。", "dim", wrap=True, xalign=0),
-                  actions=[button("手動輸入", lambda: self.host_input(self.host_page)), again])
+                  actions=[button("打開 Moonlight", moonlight), button("手動輸入", lambda: self.host_input(self.host_page)), again])
         again.grab_focus()
 
     def finder(self, limit, found=lambda: None):

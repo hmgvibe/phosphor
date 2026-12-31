@@ -20,6 +20,7 @@ efibootmgr
 kmod
 procps
 ca-certificates
+openssl
 # 備用核心：Secure Boot 還沒匯入金鑰時用它開機
 linux-image-amd64
 mokutil

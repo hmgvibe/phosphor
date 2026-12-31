@@ -91,12 +91,12 @@ def tap(name):
 
 
 reach("READY", 150)
-# 主畫面 → 菜單 → 瀏覽器（第四格）→ 安裝
+# 主畫面 → 菜單 → 瀏覽器（第三格）→ 安裝
 for key in ("shift-tab", "shift-tab", "ret"):
     hmp("sendkey " + key)
 time.sleep(2)
 shot("menu")
-for key in ("tab", "tab", "tab", "ret"):
+for key in ("tab", "tab", "ret"):
     hmp("sendkey " + key)
 time.sleep(2)
 shot("page")
@@ -133,7 +133,7 @@ reach("FILES", 90)
 time.sleep(1)
 press[0] = touch          # 從這裡開始都用手指
 touch(2445, 141, 2)       # 菜單
-touch(1368, 650, 2)       # 檔案
+touch(521, 650, 2)        # 檔案
 shot("files")
 hmp("device_add usb-storage,drive=stick,id=stick")   # 插上隨身碟
 reach("STICK", 60)
@@ -156,7 +156,7 @@ time.sleep(1)
 shot("folder")
 hmp("system_powerdown", 2)   # 電源鍵回主畫面，再進檔案頁安全退出
 touch(2445, 141, 2)
-touch(1368, 650, 4)
+touch(521, 650, 4)
 touch(2467, 126, 2)
 reach("EJECTED", 60)
 time.sleep(3)
@@ -164,7 +164,8 @@ shot("ejected")
 hmp("system_powerdown", 3)
 touch(2445, 141, 2)       # 菜單
 shot("menu2")
-touch(2215, 650, 1)       # 終端機
+touch(2215, 650, 3)       # 系統檢查
+touch(2517, 1672, 1)      # 終端機
 shot("opening")
 reach("TERMINAL", 60)
 for ch in "touch":

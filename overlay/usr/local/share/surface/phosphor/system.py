@@ -43,7 +43,40 @@ class System:
         else:
             action = button("安裝到這台 Surface…", self.install_page)
             row.append(action)
-        self.page("系統檢查", Gtk.ScrolledWindow(vexpand=True, child=results), row, actions=[summary])
+        scroll = box(gap=20)
+        scroll.append(results)
+        streams = core.read_streams()[-5:]
+        if streams:
+            scroll.append(label("最近的串流", "state", xalign=0, margin_top=28))
+            for r in reversed(streams):
+                name, note = core.stream_text(r)
+                card = box(False, gap=28)
+                card.add_css_class("item")
+                card.append(label(name, "name", xalign=0, hexpand=True))
+                card.append(label(note, "note"))
+                scroll.append(card)
+        tools = box(False)
+        tools.add_css_class("bar")
+        tip = label("鏡頭和觸控要在這台 Surface 上檢查", "state", xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        tools.append(tip)
+
+        def report():
+            save.set_sensitive(False)
+            tip.set_label("正在整理紀錄…")
+            self.background(core.save_report, lambda r: (tip.set_label(r[1]), save.set_sensitive(True)))
+
+        def terminal():
+            self.home()
+            self.session("terminal")
+        checked = core.read_selftest()
+        fresh = checked and checked["version"] == (core.read_line("/etc/phosphor-version") or "?")
+        if fresh:
+            bad = sum(not ok for ok, _, _ in checked["items"])
+            tip.set_label(f"自我檢查：{bad} 項有問題" if bad else "自我檢查：全部正常")
+        save = button("存下回報", report)
+        for b in (button("自我檢查", self.selfcheck_page, *([] if fresh else ["main"])), save, button("終端機", terminal)):
+            tools.append(b)
+        self.page("系統檢查", Gtk.ScrolledWindow(vexpand=True, child=scroll), row, tools, actions=[summary])
         action.grab_focus()
 
         def done(result):

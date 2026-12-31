@@ -6,11 +6,16 @@ on:
         description: 只建置和跑瀏覽器測試，不發布
         type: boolean
         default: false
+  schedule:
+    - cron: "17 3 1 * *"    # 每月一號：取得系統的安全修補
   push:
     branches: [main]
     paths-ignore: ["**.md"]
 permissions:
   contents: write
+  id-token: write        # 證明更新檔是由這個流程建置的
+  attestations: write
+  issues: write          # 每月建置完成時提醒簽章
 concurrency:
   group: build
   cancel-in-progress: true
@@ -57,14 +62,26 @@ jobs:
           xz -T0 -3 surface-display.img
           sha256sum surface-display.img.xz > surface-display.img.xz.sha256
           ls -l
-      - name: Publish
+      - name: Attest
+        if: ${{ !inputs.quick }}
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: out/update.json
+      - name: Draft release
         if: ${{ !inputs.quick }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # 所有測試都通過才會到這裡。已安裝的 Surface 會自動更新到最新的 release
+          # 所有測試都通過才會到這裡。先存成草稿；在自己的電腦執行 tools/sign-release.py 簽章後才公開，Surface 才會更新
           v=$((GITHUB_RUN_NUMBER + 100))
           gh release create "build-$v" --target "$GITHUB_SHA" --draft --title "Phosphor $v" \
             --notes "surface-display.img.xz：寫入隨身碟用。phosphor-$v.tar.zst：給已安裝的系統自動更新用。" \
             out/surface-display.img.xz out/surface-display.img.xz.sha256 "out/phosphor-$v.tar.zst" out/update.json
-          gh release edit "build-$v" --draft=false --latest   # 檔案都上傳完才公開
+      - name: Ask for a signature
+        if: ${{ github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$((GITHUB_RUN_NUMBER + 100))
+          gh issue create -R "$GITHUB_REPOSITORY" --assignee "$GITHUB_REPOSITORY_OWNER" --title "版本 $v 等待簽章" \
+            --body "每月建置已通過全部測試。確認後在自己的電腦執行 \`python tools/sign-release.py $v\`，才會發布給 Surface。"

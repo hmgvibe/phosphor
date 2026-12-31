@@ -127,7 +127,7 @@ EOF
 cp $efi/debian/grub.cfg $efi/BOOT/grub.cfg
 
 # 使用者：開機自動登入，沒有密碼可以登入
-useradd -m -s /bin/bash -G video,render,input,audio,netdev display
+useradd -m -s /bin/bash -G video,render,input,audio,netdev,systemd-journal display
 passwd -l display >/dev/null
 passwd -l root >/dev/null
 install -o display -g display -m 644 /usr/local/share/surface/bash_profile /home/display/.bash_profile

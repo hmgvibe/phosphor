@@ -1,11 +1,12 @@
 #!/bin/sh
-# 串流控制：surface-session back | stop | open | pair [位址] | stream wifi|full|full444 | browser [網址] | terminal
+# 串流控制：surface-session back | stop | open | pair [位址] | stream wifi|full|text|full444 | browser [網址] | terminal
 set -eu
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/surface-display"
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/moonlight.log"
 RUN="${XDG_RUNTIME_DIR:-/tmp}"
 CLI="$RUN/surface-cli-stream"    # 存在：目前是主畫面按鈕開的串流
 MANUAL="$RUN/surface-manual"       # 存在：使用者自己按電源鍵離開，不要自動連回去
+STATS="$RUN/surface-last-stream"   # 這次串流的秒數和 Moonlight 結束時的統計，surface-ui 會記成一筆成績
 BACK="$RUN/surface-back-to-gui"  # 存在：這次串流結束後要打開 Moonlight
 MOONLIGHT=${MOONLIGHT:-/opt/moonlight/AppRun}
 # 聲音只從主電腦出：Moonlight 沒有關閉聲音的選項，所以用 SDL 的無聲輸出（SDL2、SDL3 的變數名稱不同）
@@ -14,11 +15,16 @@ export SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy
 export QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-2}"
 mkdir -p "$CONF" "$(dirname "$LOG")"
 
+# 直放：只在主畫面按鈕開的串流中轉向，Moonlight 的選單和主畫面都維持橫放。觸控和筆會跟著轉
+turn() { swaymsg -q "output * transform $1" || true; }
 front() { swaymsg -q 'workspace number 1; [app_id="tw.surface.display"] focus' || true; }
 moonlight() {
   rc=0
   "$MOONLIGHT" "$@" > "$LOG" 2>&1 || rc=$?
-  running || [ -e "$BACK" ] || front   # 換畫質時舊的結束、新的已經在跑，就不要切走
+  if ! running; then   # 換畫質時舊的結束、新的已經在跑，就不要切走
+    turn normal
+    [ -e "$BACK" ] || front
+  fi
   return $rc
 }
 running() { pgrep -x moonlight >/dev/null; }
@@ -63,18 +69,29 @@ case "${1:-}" in
     case "${2:-wifi}" in
       wifi)    set -- 1824x1216 60 15000 --no-yuv444 ;;
       full)    set -- 2736x1824 60 40000 --no-yuv444 ;;
+      text)    set -- 2736x1824 30 40000 --yuv444 ;;
       full444) set -- 2736x1824 60 80000 --yuv444 ;;
       *) echo "不認得的畫質：$2" >&2; exit 2 ;;
     esac
     stop
+    size=$1
+    case "$(head -n1 "$CONF/portrait" 2>/dev/null)" in
+      90|270)
+        size=${1#*x}x${1%x*}
+        swaymsg -q 'workspace number 2' || true   # 先換到空白的工作區，才不會看到主畫面歪掉
+        turn "$(head -n1 "$CONF/portrait")" ;;
+    esac
     : > "$LOG"   # 先清掉上次的紀錄，surface-ui 靠它判斷有沒有斷線
     echo $$ > "$CLI"
+    rm -f "$STATS"
+    began=$(cut -d. -f1 /proc/uptime)
     rc=0
-    moonlight stream "$h" Desktop --resolution "$1" --fps "$2" --bitrate "$3" "$4" \
+    moonlight stream "$h" Desktop --resolution "$size" --fps "$2" --bitrate "$3" "$4" \
       --video-codec HEVC --video-decoder hardware --display-mode fullscreen \
       --no-touchscreen-trackpad --audio-on-host || rc=$?
     # 換畫質時新的串流已經接手，不要動它的標記
     [ "$(cat "$CLI" 2>/dev/null)" = $$ ] || exit $rc
+    { echo $(($(cut -d. -f1 /proc/uptime) - began)); grep -A 24 "Global video stats" "$LOG"; } > "$STATS" || true
     rm -f "$CLI"
     if [ -e "$BACK" ]; then rm -f "$BACK"; moonlight; exit; fi
     exit $rc ;;

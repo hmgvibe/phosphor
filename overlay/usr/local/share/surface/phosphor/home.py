@@ -84,24 +84,13 @@ class Home:
     def settings_page(self):
         self.up = self.settings_page
 
-        def moonlight():
-            self.home()   # 連線狀態顯示在主畫面，離開 Moonlight 後也回到那裡
-            self.session("open")
-
-        def terminal():
-            self.home()
-            self.session("terminal")
         grid = Gtk.Grid(column_homogeneous=True, column_spacing=28, row_spacing=28, margin_top=24)
-        disk = [("硬碟", core.disk_state(core.read_line(core.DISK_STATUS))[1], self.disk_page)] if os.path.exists(core.INSTALLED) else []
         items = [tile(name, note, action)[0] for name, note, action in (
             ("Wi-Fi", self.wifi_now, self.wifi_page),
             ("主電腦", core.read_line(core.HOST_FILE) or "還沒設定", self.host_page),
-            ("Moonlight", "其他程式、串流設定", moonlight),
             ("瀏覽器", core.browser_state(core.browser_version(), core.read_line(core.BROWSER_STATUS))[1], self.browser_page),
-            ("檔案", f"正在{'移動' if self.job.move else '複製'}…" if self.job else "下載、資料碟、隨身碟", self.files_page),
-            ("終端機", "輸入指令", terminal),
+            ("檔案", f"正在{'移動' if self.job.move else '複製'}…" if self.job else "下載、隨身碟、硬碟空間", self.files_page),
             ("鏡頭", core.camera_text(), self.camera_page),
-            *disk,
             ("系統檢查與更新", "Phosphor 版本 " + (core.read_line("/etc/phosphor-version") or "?"), self.check_page))]
         for i, b in enumerate(items):
             b.add_css_class("tall")
@@ -118,6 +107,19 @@ class Home:
             bar.append(label(text, "state", xalign=0, hexpand=True))
             bar.append(switch(name, core.read_line(path) != "off", flip))
             bars.append(bar)
+        turned, group = core.read_line(core.PORTRAIT_FILE), None
+        bar = box(False)
+        bar.add_css_class("bar")
+        bar.append(label("串流時的方向（實驗）。上下顛倒就換成反向", "state", xalign=0, hexpand=True))
+        for text, value in (("橫放", "off"), ("直放", "90"), ("直放反向", "270")):
+            b = Gtk.ToggleButton(label=text, focus_on_click=False, active=turned == value or value == "off" and turned not in ("90", "270"))
+            b.add_css_class("auto")
+            if group:
+                b.set_group(group)
+            group = group or b
+            b.connect("toggled", lambda w, value=value: w.get_active() and core.write_line(core.PORTRAIT_FILE, value))
+            bar.append(b)
+        bars.insert(1, bar)
         self.page("菜單", grid, *bars, back=self.home)
         items[0].grab_focus()
 
@@ -191,14 +193,16 @@ class Home:
         side.append(label(host, "host", xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=12))
         side.append(live["message"])
         chosen, group = core.read_quality(), None
-        thumb, row = box(halign=Gtk.Align.START), box(False, gap=10, homogeneous=True)
+        thumb, row = box(halign=Gtk.Align.START), box(False, gap=8, homogeneous=True)
         thumb.add_css_class("thumb")
         seg = Gtk.Overlay(child=thumb, margin_top=64)   # 底色在下，按鈕在上
         seg.add_css_class("seg")
         seg.add_overlay(row)
         seg.set_measure_overlay(row, True)
         detail = label("", "detail", margin_top=28, margin_bottom=52)
+        turned = "　直放" if core.read_line(core.PORTRAIT_FILE) in ("90", "270") else ""
         for i, (quality, name, note) in enumerate(core.QUALITY):
+            note += turned
             b = Gtk.ToggleButton(label=name, focus_on_click=False, active=quality == chosen)
             if group:
                 b.set_group(group)

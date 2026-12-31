@@ -366,6 +366,38 @@ class Update(unittest.TestCase):
         self.assertEqual(self.m.latest(source)["url"],
                          "https://github.com/hmgvibe/phosphor/releases/download/build-105/phosphor-105.tar.zst")
 
+    @unittest.skipUnless(shutil.which("openssl"), "需要 openssl")
+    def test_signature(self):
+        """有公鑰時：簽對了才接受；沒有簽章、別人簽的、內容改過都要拒絕。"""
+        good = json.dumps({"version": 105, "file": "phosphor-105.tar.zst", "size": 9, "sha256": "a" * 64}).encode()
+        pathlib.Path(self.dir, "m").write_bytes(good)
+        for k in ("mine", "other"):
+            for args in (["genpkey", "-algorithm", "ed25519", "-out", k], ["pkey", "-in", k, "-pubout", "-out", k + ".pub"],
+                         ["pkeyutl", "-sign", "-inkey", k, "-rawin", "-in", "m", "-out", k + ".sig"]):
+                subprocess.run(["openssl", *args], cwd=self.dir, check=True, capture_output=True)
+        read = lambda n: pathlib.Path(self.dir, n).read_bytes()
+        self.m.PUBLIC_KEY = os.path.join(self.dir, "mine.pub")
+        base = lambda data, **sig: self.serve({"/update.json": data, **{"/update.json.sig": s for s in sig.values()}})[0]
+        self.assertEqual(self.m.latest(base(good, sig=read("mine.sig")))["version"], 105)
+        for text, url in (("沒有簽章", base(good)), ("不正確", base(good, sig=read("other.sig"))), ("不正確", base(good, sig=b"")),
+                          ("不正確", base(good.replace(b"105", b"106"), sig=read("mine.sig")))):
+            with self.subTest(text), self.assertRaisesRegex(self.m.Problem, text):
+                self.m.latest(url)
+
+    def test_sign_tool(self):
+        """簽章工具在核對沒過時不簽。"""
+        spec = importlib.util.spec_from_file_location("sign_release", ROOT / "tools/sign-release.py")
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        info = {"version": 126, "file": "phosphor-126.tar.zst", "size": 9, "sha256": "a" * 64}
+        self.assertEqual(tool.problems(info, 126, "b" * 40, True, True), [])
+        for bad in ((info | {"version": 127}, True, True), (info | {"sha256": "x"}, True, True), (info, False, True), (info, True, False)):
+            self.assertEqual(len(tool.problems(bad[0], 126, "b" * 40, *bad[1:])), 1)
+        self.assertFalse(tool.KEY.is_relative_to(ROOT))     # 私鑰一定在倉庫外面
+        flow = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+        self.assertIn("--draft", flow)
+        self.assertNotIn("--draft=false", flow)
+
     def test_apply(self):
         """沒有準備好的更新就不動；有的話才設定試用並重新開機。"""
         ran = []
@@ -1040,7 +1072,7 @@ class Auto(unittest.TestCase):
             a = self.auto.step(self.now, online, self.idle, mode, enabled, self.idle >= (60 if page else 5))
             if a:
                 out.append((t, a))
-            if a == "connect":
+            if a in ("connect", "try"):
                 break
         return out
 
@@ -1096,9 +1128,30 @@ class Auto(unittest.TestCase):
         for _ in range(3):
             self.assertEqual([a for _, a in self.run_for(30, True)], ["connect"])
             self.stream(10, retry=True)
-        self.assertEqual(self.run_for(300, True), [])
-        self.auto.started()
+        self.assertEqual(self.run_for(295, True), [])       # 之後每 5 分鐘試一次
+        self.assertEqual(self.run_for(30, True), [(5, "connect")])
+        self.stream(10, retry=True)
+        self.assertEqual(self.run_for(150, True), [])
+        self.auto.started()                                 # 自己按「連線」就重新計算
+        self.stream(10, retry=True)
         self.assertEqual([a for _, a in self.run_for(30, True)], ["connect"])
+
+    def test_late_retry_stays_dark(self):
+        """一直連不上時仍會熄屏；熄屏後繼續試，但不亮屏。連上再斷線就恢復正常的重試。"""
+        seen = []
+        for _ in range(8):
+            got = self.run_for(400, True)
+            seen += [a for _, a in got]
+            while got[-1][1] not in ("connect", "try"):
+                got = self.run_for(400, True)
+                seen += [a for _, a in got]
+            self.stream(45, retry=True)
+        self.assertEqual(seen[:3], ["connect"] * 3)
+        self.assertIn("blank", seen)
+        self.assertEqual(set(seen[seen.index("blank") + 1:]), {"try"})
+        self.auto.blank = False
+        self.stream(600, retry=True)
+        self.assertEqual(self.run_for(60, True), [(10, "connect")])
 
     def test_does_not_interrupt(self):
         self.assertEqual(self.run_for(300, True, touch=True), [])
@@ -1128,6 +1181,72 @@ class Auto(unittest.TestCase):
                                ("Received first video packet after 200 ms\nConnection terminated: -100", "lost")):
                 self.ui.write_line(p, text)
                 self.assertEqual(self.ui.stream_state(p), want)
+
+
+class Streams(unittest.TestCase):
+    """串流成績、回報和自我檢查的判斷。"""
+    STATS = ("1002\n00:16:42 - SDL Info (0): Global video stats\n----\nVideo stream: 2736x1824 57.42 FPS (Codec: HEVC)\n"
+             "Frames dropped by your network connection: 0.10%\nFrames dropped due to network jitter: 4.88%\n"
+             "Average network latency: 10 ms (variance: 10 ms)\nAverage decoding time: 0.97 ms\n")
+
+    def setUp(self):
+        self.ui = load_ui()
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        for name in ("STREAMS_FILE", "SELFTEST_FILE"):
+            setattr(self.ui, name, os.path.join(self.dir.name, name))
+
+    def test_record(self):
+        ui = self.ui
+        r = ui.stream_record(self.STATS, "full444", False, 0)
+        self.assertEqual((r["seconds"], r["network"], r["jitter"], r["latency"], r["decode"]), (1002, .1, 4.88, 10, .97))
+        self.assertIn("「文字」", ui.stream_advice(r))
+        self.assertIn("網路線", ui.stream_advice({**r, "quality": "wifi"}))
+        self.assertEqual(ui.stream_advice({**r, "seconds": 30}), "")
+        self.assertEqual(ui.stream_advice({**r, "jitter": 1}), "")
+        self.assertEqual(ui.stream_advice(None), "")
+        self.assertIsNone(ui.stream_record("3\n", "full", False))
+        self.assertIsNone(ui.stream_record("", "full", False))
+        na = ui.stream_record(self.STATS.replace("10 ms (variance: 10 ms)", "N/A"), "text", True, 0)
+        self.assertIsNone(na["latency"])
+        self.assertEqual(ui.stream_text(na)[1], "少顯示 5.0%　中途斷線")
+        self.assertTrue(set(ui.EASIER) | set(ui.EASIER.values()) <= {q[0] for q in ui.QUALITY})
+
+    def test_history(self):
+        ui = self.ui
+        r = ui.stream_record(self.STATS, "text", False, 0)
+        for n in range(5):
+            ui.save_stream({**r, "seconds": n}, keep=3)
+        with open(ui.STREAMS_FILE, "a", encoding="utf-8") as f:
+            f.write("壞掉的一行\n{}\n")
+        self.assertEqual([x["seconds"] for x in ui.read_streams()], [2, 3, 4])
+
+    def test_report(self):
+        ui, home = self.ui, os.path.join(self.dir.name, "home")
+        ui.run = lambda args, **k: (True, "GET https://10.0.0.2:47984/launch?rikey=SECRET&x=1 done" if args[0] == "journalctl" else "[通過] 核心")
+        ok, text = ui.save_report(home, 0)
+        self.assertTrue(ok, text)
+        name, = os.listdir(os.path.join(home, "Downloads"))
+        body = pathlib.Path(home, "Downloads", name).read_text(encoding="utf-8")
+        self.assertIn("launch?… done", body)
+        self.assertNotIn("SECRET", body)
+        self.assertNotIn(":", name)     # Windows 不接受
+        for part in ("== 系統檢查", "== 串流成績", "== 自我檢查\n還沒做過"):
+            self.assertIn(part, body)
+
+    def test_selfcheck(self):
+        ui = self.ui
+        self.assertIn("全黑", ui.frame_problem(bytes(40 * 30 * 4), 40, 30))
+        self.assertIn("沒有內容", ui.frame_problem(b"\x80\x80\x80\xff" * 1200, 40, 30))
+        self.assertEqual(ui.frame_problem((b"\x20\x20\x20\xff" * 20 + b"\xc0\xc0\xc0\xff" * 20) * 30, 40, 30), "")
+        self.assertIn("不完整", ui.frame_problem(b"", 40, 30))
+        self.assertEqual(ui.touch_problem([5, 28.4]), ("", "最多偏 28 像素"))
+        self.assertEqual(ui.touch_problem([5, 90])[0], "位置不準")
+        self.assertEqual(ui.touch_problem([5, None])[0], "1 個位置點不到")
+        self.assertEqual(ui.touch_problem([None])[1], "")
+        self.assertIsNone(ui.read_selftest())
+        ui.write_line(ui.SELFTEST_FILE, json.dumps({"version": 126, "at": "x", "items": [[True, "觸控", ""]]}))
+        self.assertEqual(ui.selftest_text(ui.read_selftest()), "版本 126　x\n[通過] 觸控")
 
 
 class Brightness(unittest.TestCase):
@@ -1220,6 +1339,27 @@ class Session(unittest.TestCase):
                 self.assertTrue(log.startswith("2 dummy "), log)
                 if action.startswith("stream"):
                     self.assertIn("--resolution 2736x1824", log)
+
+
+    @unittest.skipUnless(shutil.which("bash"), "需要 bash")
+    def test_portrait(self):
+        """直放時解析度的長寬對調，結束後轉回來；同時留下統計。"""
+        script = (OVERLAY / "usr/local/bin/surface-session").as_posix()
+        for value, size, turns in (("90", "1824x2736", ["90", "normal"]), ("off", "2736x1824", ["normal"]), ("; reboot", "2736x1824", ["normal"])):
+            with self.subTest(value), tempfile.TemporaryDirectory() as d:
+                d = pathlib.Path(d)
+                (d / "surface-display").mkdir()
+                for name, text in (("host", "my-pc"), ("portrait", value)):
+                    (d / "surface-display" / name).write_text(text + "\n", encoding="utf-8", newline="\n")
+                for name, text in (("moonlight", 'echo "$*"; echo "Global video stats"; echo "x: 1"'), ("pgrep", "exit 1"), ("swaymsg", 'echo "$*" >> sway')):
+                    (d / name).write_text("#!/bin/sh\n" + text + "\n", encoding="utf-8", newline="\n")
+                    (d / name).chmod(0o755)
+                subprocess.run(["bash", "-c", 'cd "$1"; export PATH="$PWD:$PATH" XDG_CONFIG_HOME=. XDG_RUNTIME_DIR=. XDG_STATE_HOME=. '
+                                'MOONLIGHT="$PWD/moonlight"; sh "$2" stream text', "_", d.as_posix(), script], check=True)
+                self.assertIn(f"--resolution {size} --fps 30 --bitrate 40000 --yuv444", (d / "moonlight.log").read_text(encoding="utf-8"))
+                self.assertEqual(re.findall(r"transform (\S+)", (d / "sway").read_text(encoding="utf-8")), turns)
+                stats = (d / "surface-last-stream").read_text(encoding="utf-8").splitlines()
+                self.assertTrue(stats[0].isdigit() and stats[1:] == ["Global video stats", "x: 1"], stats)
 
 
 class Grub(unittest.TestCase):

@@ -22,12 +22,13 @@ entry { min-height: 140px; font-size: 60px; border-radius: 24px; padding: 0 40px
 .detail { font-size: 34px; color: #9aa7b4; }
 button.icon { min-width: 112px; min-height: 112px; padding: 0; border-radius: 56px; background: #232a32; }
 .seg { background: #101418; border-radius: 66px; padding: 10px; }
-.seg button { min-height: 112px; padding: 0; border-radius: 56px; font-size: 38px; background: transparent; color: #9aa7b4; }
+.seg button { min-height: 112px; padding: 0; border-radius: 56px; font-size: 36px; background: transparent; color: #9aa7b4; }
 .seg button:checked { color: #e8ecf0; }
-/* 選中的底色是另一塊，切換時左右滑動。寬度和距離：(808 − 左右留白 20 − 兩個間隔 20) ÷ 3 = 256，再加間隔 10 */
-.thumb { min-width: 256px; min-height: 112px; border-radius: 56px; background: #303a45; }
-.thumb.at1 { transform: translateX(266px); }
-.thumb.at2 { transform: translateX(532px); }
+/* 選中的底色是另一塊，切換時左右滑動。寬度和距離：(808 − 左右留白 20 − 三個間隔 24) ÷ 4 = 191，再加間隔 8 */
+.thumb { min-width: 191px; min-height: 112px; border-radius: 56px; background: #303a45; }
+.thumb.at1 { transform: translateX(199px); }
+.thumb.at2 { transform: translateX(398px); }
+.thumb.at3 { transform: translateX(597px); }
 .side button.go { min-height: 168px; border-radius: 84px; font-size: 54px; }
 .state { font-size: 38px; color: #9aa7b4; }
 button.auto { min-height: 84px; padding: 0 20px 0 32px; border-radius: 42px; font-size: 34px; color: #9aa7b4; }
@@ -83,6 +84,7 @@ button.tile.small { min-height: 136px; }
 .free { background: #1b222a; box-shadow: inset 0 0 0 2px #333e4a; }
 .item .name { font-size: 40px; }
 .item .note { font-size: 32px; color: #9aa7b4; }
+.spot { background: #2f6fde; border: 12px solid #e8ecf0; border-radius: 80px; }
 .bar { background: #181e25; border-radius: 28px; padding: 24px 24px 24px 40px; }
 window.float { background: transparent; }
 .toast { background: #1d242c; border: 2px solid #3d4a57; border-radius: 36px; padding: 24px 28px 24px 44px; font-size: 42px; }

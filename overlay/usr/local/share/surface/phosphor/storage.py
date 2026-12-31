@@ -20,7 +20,7 @@ class Storage:
         chart = box(gap=24, margin_bottom=12)
         area.append(chart)
         area.append(state)
-        self.page("硬碟", area)
+        self.page("硬碟", area, back=self.files_page)
         alive = lambda: bool(area.get_root())
         shown = [None]
 
@@ -250,7 +250,7 @@ class Storage:
             service("eject", done)
         out = button("安全退出隨身碟", eject)
         self.page("檔案", area, actions=(out,), back=self.settings_page)
-        seen = [None, None, ""]  # 插著的 USB 裝置、目前列出的位置、退出後的提示
+        seen = [None, None, "", True]  # 插著的 USB 裝置、目前列出的位置、退出後的提示、第一次畫
 
         def draw():
             if not area.get_root():
@@ -261,6 +261,11 @@ class Storage:
                 area.remove(area.get_first_child())
             for name, path in found:
                 area.append(choice(name, core.files.free_text(path), lambda name=name, path=path: self.folder_page(name, path, path)))
+            if os.path.exists(core.INSTALLED):
+                area.append(choice("硬碟空間與資料碟", core.disk_state(core.read_line(core.DISK_STATUS))[1], self.disk_page))
+            if seen[3]:
+                seen[3] = False
+                area.get_first_child().grab_focus()
             sticks = any(p.startswith(core.files.MEDIA) for _, p in found)
             out.set_visible(sticks)
             out.set_sensitive(not self.job)

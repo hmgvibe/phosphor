@@ -128,7 +128,7 @@ echo "== 從 USB 安裝"
 boot "$OUT/install.txt" "$W/first.sh" -device qemu-xhci -drive if=none,id=usb,format=raw,file="$W/usb.img" -device usb-storage,drive=usb,bootindex=1
 if wait_for "$OUT/install.txt" INSTALL-READY 120; then
   # 主畫面 → 設定 → 系統檢查 → 安裝 → 勾選兩項 → 下一步 → 清空並安裝
-  keys shift-tab shift-tab ret wait:3 tab tab tab tab tab tab tab ret wait:3 shot:check ret wait:3 shot:install1 spc tab spc tab shot:install2 ret wait:2 shot:install3 tab ret wait:6 shot:install4
+  keys shift-tab shift-tab ret wait:3 tab tab tab tab tab ret wait:3 shot:check ret wait:3 shot:install1 spc tab spc tab shot:install2 ret wait:2 shot:install3 tab ret wait:6 shot:install4
   wait_for "$OUT/install.txt" INSTALL-END 420 || true
   keys wait:1 shot:install5 || true
 fi
@@ -138,7 +138,7 @@ tr -d '\r' < "$OUT/install.txt" | sed -n '/^root=/,$p'
 echo "== 拿掉 USB，從內建硬碟開機"
 boot "$OUT/installed.txt" "$W/second.sh"
 wait_for "$OUT/installed.txt" SECOND-END 260 || true
-keys shot:installed shift-tab shift-tab ret wait:3 tab tab tab tab tab tab tab ret wait:4 shot:disk || true
+keys shot:installed shift-tab shift-tab ret wait:3 tab tab tab ret wait:3 tab ret wait:4 shot:disk || true
 kill "$QPID" 2>/dev/null || true; wait "$QPID" 2>/dev/null || true
 QPID=
 tr -d '\r' < "$OUT/installed.txt" | sed -n '/^root=/,$p'
@@ -147,20 +147,28 @@ rm -f "$W/usb.img"      # 後面用不到，先讓出空間
 mkdir -p "$W/web/good" "$W/web/bad"
 v=$(tar -xOf "$PKG" --zstd ./etc/phosphor-version)
 zstd -dqf "$PKG" -o "$W/base.tar"
+# 測試用的金鑰：正式的私鑰不在這裡。forged 用另一把簽，要被拒絕
+for k in good other; do openssl genpkey -algorithm ed25519 -out "$W/$k.key"; done
+openssl pkey -in "$W/good.key" -pubout -out "$W/good.pub"
+sign() { openssl pkeyutl -sign -inkey "$W/$1.key" -rawin -in "$2/update.json" -out "$2/update.json.sig"; }
 package() { # 資料夾、版本：用同一個系統做出新版本的更新檔
   local d=$W/web/$1 f=phosphor-$2.tar.zst x=$W/change-$1
-  mkdir -p "$x/etc"; echo "$2" > "$x/etc/phosphor-version"
+  mkdir -p "$x/etc"; echo "$2" > "$x/etc/phosphor-version"; cp "$W/good.pub" "$x/etc/phosphor-update.pub"
   if [ "$1" = bad ]; then mkdir -p "$x/usr/local/bin"; printf '#!/bin/sh\nexit 1\n' > "$x/usr/local/bin/surface-ui"; chmod 755 "$x/usr/local/bin/surface-ui"; fi
   cp "$W/base.tar" "$W/new.tar"
   (cd "$x" && find . -type f -print0 | tar --null -T - --owner=0 --group=0 -rf "$W/new.tar")   # 後面的檔案會蓋過前面的
   zstd -q -T0 -1 -f "$W/new.tar" -o "$d/$f"
   printf '{"version": %s, "file": "%s", "size": %s, "sha256": "%s"}\n' "$2" "$f" "$(stat -c %s "$d/$f")" "$(sha256sum "$d/$f" | cut -d' ' -f1)" > "$d/update.json"
+  sign good "$d"
 }
-package good $((v + 1)); package bad $((v + 2)); rm -f "$W/new.tar" "$W/base.tar"
+package good $((v + 1)); package bad $((v + 2))
+mkdir -p "$W/web/forged" "$W/web/unsigned"; cp "$W/web/good/update.json" "$W/web/forged"; cp "$W/web/good/update.json" "$W/web/unsigned"; sign other "$W/web/forged"
+ rm -f "$W/new.tar" "$W/base.tar"
 python3 -m http.server --bind 127.0.0.1 --directory "$W/web" 18080 > /dev/null 2>&1 &
 WEB=$!
 cat > "$W/third.sh" <<EOF
 v=$v
+key='$(cat "$W/good.pub")'
 EOF
 cat >> "$W/third.sh" <<'EOF'
 now=$(cat /etc/phosphor-version)
@@ -192,7 +200,10 @@ case $((now - v)) in
      echo "disk_busy=${busy:-fail}"
      echo "disk_dropped=$(sha256sum < /srv/surface/files/drop.bin | cut -c1-64)"
      ls -ln /srv/surface/files; journalctl -u surface-disk.service --no-pager -n 15
-     echo keep-me > /home/display/.config/surface-display/marker; echo mid=$(cat /etc/machine-id); get good; sync; systemctl reboot ;;
+     echo keep-me > /home/display/.config/surface-display/marker; echo mid=$(cat /etc/machine-id)
+     echo "$key" > /etc/phosphor-update.pub
+     for x in forged unsigned; do get $x > /dev/null; grep -q 簽章 /run/surface-update/status && [ ! -e /var/lib/surface/update-ready ] && echo "refused_$x=ok"; done
+     get good; sync; systemctl reboot ;;
   1) if [ -e /var/lib/surface/update-pending ] || [ -e /var/lib/surface/update-failed ]; then
        for i in $(seq 1 20); do [ -e /var/lib/surface/update-failed ] && break; sleep 1; done
        echo "rolled_back failed=$(( $(cat /var/lib/surface/update-failed) - v )) slot=$(/usr/local/sbin/surface-slot where)"
@@ -233,7 +244,7 @@ if wait_for "$OUT/update.txt" NOTICE-READY 300; then sleep 18; keys shot:notice 
 wait_for "$OUT/update.txt" UPDATE-END 720 || true
 kill "$QPID" 2>/dev/null || true; wait "$QPID" 2>/dev/null || true
 QPID=
-tr -d '\r' < "$OUT/update.txt" | grep -aE '^(BOOT|disk_|update_|mid=|marker=|confirmed=|rolled_back|still_old|done=|trial|bad version|UPDATE)|surface-update' || true
+tr -d '\r' < "$OUT/update.txt" | grep -aE '^(BOOT|disk_|refused_|update_|mid=|marker=|confirmed=|rolled_back|still_old|done=|trial|bad version|UPDATE)|surface-update' || true
 [ "$(tr -d '\r' < "$OUT/update.txt" | grep -a '^mid=' | sort -u | wc -l)" = 1 ] || { echo "沒有通過：更新後 machine-id 改變" >&2; badid=1; }
 
 for n in check install1 install2 install3 install4 install5 installed disk notice; do
@@ -268,6 +279,8 @@ check update 'disk_busy=ok'
 check update "disk_dropped=$(sha256sum < "$W/test.bin" | cut -c1-64)"
 check update "disk_kept=$(sha256sum < "$W/test.bin" | cut -c1-64)"
 check update 'BOOT version=0 root=/dev/nvme0n1p2 slot=a a'
+check update 'refused_forged=ok'
+check update 'refused_unsigned=ok'
 check update 'update_good .*"ready"'
 check update 'still_old ready=1'
 check update 'done=1'

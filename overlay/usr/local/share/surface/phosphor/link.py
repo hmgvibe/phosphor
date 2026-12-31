@@ -29,6 +29,9 @@ class Link:
         if mode == "stream":
             self.decide(True)
             state = core.stream_state()
+            if self.dark and state == "ok":   # 熄屏時試著連線，有畫面了才亮屏
+                self.dark = self.auto.blank = False
+                self.background(lambda: core.run(["surface-brightness", "on"]), lambda _: None)
             late = state == "starting" and time.monotonic() - self.started_at > core.Auto.START_LIMIT
             if self.kind == "stream" and not self.lost and (state == "lost" or late):
                 self.lost = True
@@ -61,6 +64,9 @@ class Link:
             self.trail = []
             self.win.set_child(box())  # 全黑而且沒有按鈕，喚醒時不會誤觸
             self.background(lambda: core.run(["surface-brightness", "off"]), lambda _: None)
+        elif action == "try":
+            self.dark = True
+            self.session("stream", core.read_quality(), auto=True)
         elif action:
             self.background(lambda: core.run(["surface-brightness", "on"]), lambda _: None)
             if not self.live:
@@ -126,6 +132,7 @@ class Link:
             os.remove(core.MANUAL_FILE)
         except OSError:
             pass
+        quality = args[1] if args[0] == "stream" else None
         self.say({"browser": "正在打開瀏覽器…", "terminal": "正在打開終端機…"}.get(args[0], "正在啟動…") + "短按電源鍵可以隨時返回")
         self.busy += 1
 
@@ -139,7 +146,13 @@ class Link:
             browser = self.kind in ("browser", "terminal")
             retry = ok if self.kind == "pair" else not manual and not browser and (
                 self.lost or not ok or (self.kind == "stream" and core.stream_state() == "lost"))
-            self.auto.ended(time.monotonic(), time.monotonic() - self.started_at, retry)
+            lasted = time.monotonic() - self.started_at
+            self.auto.ended(time.monotonic(), lasted, retry)
+            self.dark, record = False, None
+            if quality:
+                record = core.stream_record(core.log_tail(core.STATS_FILE, 40), quality, retry)
+                if record:
+                    core.save_stream(record)
             if self.live:
                 if self.kind == "pair" and not ok:
                     text = f"配對沒有完成。{out[-120:]}"
@@ -147,9 +160,9 @@ class Link:
                     text = out[-120:] or "沒有正常結束，請再試一次。"
                 elif self.kind == "stream" and retry:
                     text = "連線中斷，主電腦可用時會自動重試。" if self.auto.tries < core.Auto.TRIES \
-                        else "連不上，請確認主電腦後按「連線」。"
+                        else "連不上，每 5 分鐘會再試一次。也可以確認主電腦後按「連線」。"
                 else:
-                    text = ""
+                    text = core.stream_advice(record)
                 self.say(text)
             self.poll()
         self.background(lambda: core.run(["surface-session", *args], timeout=None), done)
