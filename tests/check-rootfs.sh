@@ -40,7 +40,7 @@ for f in usr/local/bin/surface-browser usr/local/bin/surface-keyboard usr/local/
   usr/local/share/surface/rime/{default.yaml,luna_pinyin.schema.yaml}; do need "$f"; done
 # 檔案頁和終端機
 for f in usr/bin/foot usr/bin/tmux etc/xdg/foot/phosphor.ini etc/phosphor-tmux.conf usr/local/bin/surface-terminal \
-  usr/local/sbin/surface-usb usr/local/share/surface/files.py etc/systemd/system/surface-usb-{mount,eject}.service; do need "$f"; done
+  usr/local/sbin/surface-usb usr/local/share/surface/files.py usr/local/share/surface/phosphor/{core,widgets,app,home,link,network,system,storage,camera,floats}.py usr/local/share/surface/phosphor/style.css etc/systemd/system/surface-usb-{mount,eject}.service; do need "$f"; done
 for m in exfat/exfat ntfs3/ntfs3; do
   ls "$R"/lib/modules/*surface*/kernel/fs/$m.ko* >/dev/null 2>&1 || { echo "  缺隨身碟格式的核心模組 $m" >&2; fail=1; }
 done

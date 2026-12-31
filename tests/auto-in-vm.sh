@@ -13,11 +13,11 @@ time.sleep(999)
 EOF
 printf '#!/bin/sh\nexec /var/tmp/fake/moonlight "$@"\n' > $F/AppRun
 printf '#!/bin/sh\ncase "$*" in *max) echo 1000 ;; *get) echo 500 ;; *"set 0") echo screen-off >> /var/tmp/fake/log ;; *-r*) echo screen-on >> /var/tmp/fake/log ;; esac\n' > $F/brightnessctl
-cp /usr/local/bin/surface-ui $F/original; cp $F/original $F/surface-ui
+cp /usr/local/share/surface/phosphor/core.py $F/original; cp $F/original $F/core.py
 chmod 755 $F/*; chmod 666 $F/log
 mount --bind $F/AppRun /opt/moonlight/AppRun
 mount --bind $F/brightnessctl /usr/bin/brightnessctl
-mount --bind $F/surface-ui /usr/local/bin/surface-ui
+mount --bind $F/core.py /usr/local/share/surface/phosphor/core.py
 host() { python3 -c '
 import socket
 s = socket.create_server(("127.0.0.1", 47989))
@@ -35,7 +35,7 @@ C=/home/display/.config/surface-display; mkdir -p $C
 rm -f $C/host; chown -R display: /home/display/.config
 python3 - <<'EOF' &
 import importlib.machinery, importlib.util, socket, struct, threading
-l = importlib.machinery.SourceFileLoader("ui", "/usr/local/bin/surface-ui")
+l = importlib.machinery.SourceFileLoader("ui", "/usr/local/share/surface/phosphor/core.py")
 ui = importlib.util.module_from_spec(importlib.util.spec_from_loader("ui", l)); l.exec_module(ui)
 name = lambda n: b"".join(bytes([len(p)]) + p for p in n.encode().split(b".")) + b"\0"
 rec = lambda owner, kind, data: name(owner) + struct.pack(">HHIH", kind, 1, 60, len(data)) + data
@@ -61,7 +61,7 @@ echo AUTO-ENTER   # boot-test.sh 看到就截圖並按 Enter
 want find "start pair" 15
 [ "$(cat $C/host 2>/dev/null)" = VM-Test ] && echo auto_find_name=ok || echo "auto_find_name=fail 得到 $(cat $C/host 2>/dev/null)"
 kill $A; pkill -x moonlight; sleep 2; : > $F/log
-sed 's/BLANK_AFTER = 600/BLANK_AFTER = 15/; s|^POWER = .*|POWER = "/var/tmp/fake/power"|' $F/original > $F/surface-ui   # 掛載的是同一個檔案，直接改內容
+sed 's/BLANK_AFTER = 600/BLANK_AFTER = 15/; s|^POWER = .*|POWER = "/var/tmp/fake/power"|' $F/original > $F/core.py   # 掛載的是同一個檔案，直接改內容
 echo 127.0.0.1 > $C/host; chown -R display: /home/display/.config
 host
 pkill -x surface-ui

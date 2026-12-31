@@ -113,7 +113,7 @@ disk_on disk_created
 runuser -u display -- env HOME=/home/display python3 - <<'PY'
 import importlib.machinery, importlib.util, sys
 sys.dont_write_bytecode = True
-l = importlib.machinery.SourceFileLoader("ui", "/usr/local/bin/surface-ui")
+l = importlib.machinery.SourceFileLoader("ui", "/usr/local/share/surface/phosphor/core.py")
 ui = importlib.util.module_from_spec(importlib.util.spec_from_loader("ui", l)); l.exec_module(ui)
 total, parts = ui.disk_map(ui.run(ui.LSBLK)[1])
 print(total, parts)

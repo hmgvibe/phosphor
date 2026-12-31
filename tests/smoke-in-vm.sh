@@ -38,7 +38,7 @@ import faulthandler, importlib.machinery, importlib.util, time, gi
 faulthandler.dump_traceback_later(60, exit=True)   # 卡住就印出停在哪裡，後面的測試才不會錯開
 gi.require_version("Gst", "1.0"); gi.require_version("Gdk", "4.0"); gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, Graphene, Gsk, Gst, Gtk
-loader = importlib.machinery.SourceFileLoader("ui", "/usr/local/bin/surface-ui")
+loader = importlib.machinery.SourceFileLoader("ui", "/usr/local/share/surface/phosphor/core.py")
 ui = importlib.util.module_from_spec(importlib.util.spec_from_loader("ui", loader)); loader.exec_module(ui)
 Gst.init(None); got = {"n": 0}
 def keep(*a):   # 測試影像沒有限速，每張 5 MB，全部留著會把記憶體用完
@@ -69,7 +69,7 @@ systemd-run -q --unit=camshare -p User=display -p Restart=always -p RestartSec=1
 sleep 3
 python3 - <<'EOF'
 import importlib.machinery, importlib.util, socket
-loader = importlib.machinery.SourceFileLoader("ui", "/usr/local/bin/surface-ui")
+loader = importlib.machinery.SourceFileLoader("ui", "/usr/local/share/surface/phosphor/core.py")
 ui = importlib.util.module_from_spec(importlib.util.spec_from_loader("ui", loader)); loader.exec_module(ui)
 print("share_name=%s" % ("ok" if ui.mdns_lookup("surface-display.local", 3) else "missing"))
 c = socket.create_connection(("127.0.0.1", 8554), 5)

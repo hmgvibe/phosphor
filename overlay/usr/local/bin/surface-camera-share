@@ -35,7 +35,7 @@ COMMAND = shlex.split(os.environ.get("SURFACE_CAMERA_COMMAND", "")) or [sys.exec
 
 
 def load_ui():
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "surface-ui")
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/surface/phosphor/core.py")
     loader = importlib.machinery.SourceFileLoader("surface_ui", path)
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("surface_ui", loader))
     sys.dont_write_bytecode = True

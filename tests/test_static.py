@@ -35,8 +35,12 @@ def scripts():
                 yield p
 
 
-def load_ui(name="surface-ui"):
-    path = str(OVERLAY / "usr/local/bin" / name)
+UI = OVERLAY / "usr/local/share/surface/phosphor"
+
+
+def load_ui(name="core"):
+    """預設載入主畫面的判斷部分；也可以指定 bin 裡的程式。"""
+    path = str(UI / "core.py" if name == "core" else OVERLAY / "usr/local/bin" / name)
     loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     sys.dont_write_bytecode = True
@@ -880,10 +884,31 @@ class Files(unittest.TestCase):
             self.assertNotIn(word, text)
 
 
+class Modules(unittest.TestCase):
+    def test_names_exist(self):
+        """頁面分在不同檔案，用到的 core 名稱、元件和方法都要真的存在。"""
+        import ast
+        core, trees = load_ui(), {p.stem: ast.parse(p.read_text(encoding="utf-8")) for p in UI.glob("*.py")}
+        widgets = {n.name for n in trees["widgets"].body if isinstance(n, (ast.FunctionDef, ast.ClassDef))} | {"ART", "EDGE", "Layer"}
+        methods, used = [], set()
+        for name, tree in trees.items():
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "core":
+                    self.assertTrue(hasattr(core, n.attr), f"{name}: core.{n.attr}")
+                if isinstance(n, ast.ImportFrom) and n.module == "widgets":
+                    self.assertLessEqual({a.name for a in n.names}, widgets, name)
+            if name not in ("core", "widgets"):
+                methods += [f.name for c in tree.body if isinstance(c, ast.ClassDef) for f in c.body if isinstance(f, ast.FunctionDef)]
+                used |= {n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                         and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"}
+        self.assertEqual(len(methods), len(set(methods)), "不同檔案有同名的方法")
+        self.assertLessEqual(used, set(methods) | {"set_child"})
+
+
 class Ui(unittest.TestCase):
     def test_motion(self):
         """動畫都要短，用到的名稱都有定義；鍵盤的按鍵不能有動畫，打字才不會慢。"""
-        css = load_ui().CSS
+        css = (UI / "style.css").read_text(encoding="utf-8")
         defined = set(re.findall(r"@keyframes (\w+)", css))
         rules = re.findall(r"^([^@\n{]+)\{[^}]*?animation: (\w+) (\d+)ms", css, re.M)
         self.assertEqual({name for _, name, _ in rules}, defined)

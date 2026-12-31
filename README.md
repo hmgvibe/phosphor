@@ -73,7 +73,7 @@ sudo ./build.sh
 - **更新隨身碟時保留設定**：`tools/backup-settings.py` 從舊隨身碟取出 Wi-Fi、配對和畫質，`tools/add-settings.py` 放進新映像，第一次開機自動還原。這兩步都在自己的電腦上做，含設定的檔案不要上傳。
 - **瀏覽器**：`surface-browser` 負責安裝、移除、打開和關閉，程式在 `~/.local/share/phosphor/firefox`，個人資料在 `~/.config/phosphor-browser`；共用設定在 `/etc/firefox/policies/policies.json`。下載走 HTTPS，並核對 Mozilla 公布的 SHA-256。
 - **懸浮鍵盤**：`surface-keyboard`，在瀏覽器、終端機和替檔案命名時使用。用 `input-method-v2` 送中文、`virtual-keyboard-v1` 送按鍵，拼音由 librime 處理；選字習慣存在 `~/.config/surface-display/rime`，不會傳出去。
-- **檔案**：畫面在 `surface-ui`，動作在 `share/surface/files.py`。跨裝置移動會先完整複製再刪除原檔；沒複製完的檔案以 `.複製中-` 開頭，失敗或取消時清掉。隨身碟由 `surface-usb`（root）掛載到 `/run/media/surface`，不碰內建硬碟和開機用的隨身碟。
+- **檔案**：畫面在 `phosphor/storage.py`，動作在 `share/surface/files.py`。跨裝置移動會先完整複製再刪除原檔；沒複製完的檔案以 `.複製中-` 開頭，失敗或取消時清掉。隨身碟由 `surface-usb`（root）掛載到 `/run/media/surface`，不碰內建硬碟和開機用的隨身碟。
 - **終端機**：`surface-terminal` 用 foot 開啟 tmux 工作階段 `main`，設定在 `/etc/xdg/foot/phosphor.ini` 和 `/etc/phosphor-tmux.conf`。
 - **亮度**：音量鍵調整，每次都存進 `~/.config/surface-display/brightness`，開機時由 `surface-brightness restore` 套用，更新系統也會帶過去。
 - **低電量提示**：沒接電源時，降到 20%、10%、5% 各提醒一次，用 gtk4-layer-shell 疊在全螢幕串流上；10% 以下會留著，直到按「知道了」或接上電源。降到 3% 會在 30 秒後自動正常關機，接上電源就取消。
@@ -94,7 +94,8 @@ sudo ./build.sh
 | `provision.sh` | 在新系統裡面執行的設定步驟 |
 | `config.env`、`packages.txt` | 版本、來源、套件清單 |
 | `overlay/` | 直接放進系統的檔案 |
-| `overlay/usr/local/bin/surface-ui` | 觸控主畫面 |
+| `overlay/usr/local/bin/surface-ui` | 啟動觸控主畫面 |
+| `overlay/usr/local/share/surface/phosphor/` | 主畫面的內容：`core.py` 是判斷和讀寫，`widgets.py` 是共用元件，其他依頁面分開 |
 | `overlay/usr/local/bin/surface-check` | 系統檢查 |
 | `overlay/usr/local/sbin/surface-install` | 安裝到內建硬碟 |
 | `overlay/usr/local/sbin/surface-disk` | 建立資料碟並分享給主電腦 |
