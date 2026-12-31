@@ -74,9 +74,9 @@ def layout():
     root = sh("findmnt", "-no", "SOURCE", "/").strip()
     disk = sh("lsblk", "-no", "PKNAME", root).split()[0]
     parts = {}
-    for line in sh("lsblk", "-nro", "NAME,PARTLABEL", "/dev/" + disk).splitlines():
-        name, _, label = line.partition(" ")
-        if name != disk:
+    for line in sh("lsblk", "-nro", "NAME,TYPE,PARTLABEL", "/dev/" + disk).splitlines():
+        name, kind, label = (line + "  ").split(" ", 2)
+        if kind == "part":           # 加密區打開後會多一層 crypt，不是分割區
             parts[name] = label.strip()
     if parts.get(root.rsplit("/", 1)[-1]) not in ("phosphor-a", "phosphor-b"):
         raise Problem("這個硬碟不是由 Phosphor 分割的，不能建立資料碟。")

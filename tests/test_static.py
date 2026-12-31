@@ -197,7 +197,8 @@ class Disk(unittest.TestCase):
             at += size * 2048
         m.BLOCK, m.INSTALLED, m.BEFORE = str(d), str(d), str(d / "state/before")
         self.calls, self.fail = [], ""
-        rows = "nvme0n1 \n" + "".join(f"nvme0n1p{i} {n}\n" for i, n in enumerate(labels, 1))
+        # 加密區打開後，lsblk 會多列一層 crypt，不能當成分割區
+        rows = "nvme0n1 disk \n" + "".join(f"nvme0n1p{i} part {n}\n" for i, n in enumerate(labels, 1)) + "surface-vault crypt \n"
 
         def sh(*a, stdin=None, check=True):
             self.calls.append((a, stdin))
@@ -445,6 +446,42 @@ class Update(unittest.TestCase):
             self.assertEqual(set(seen), {"107"})
             self.assertEqual(ran, ["where", "env"] if good else ["where", "reboot"])
             self.assertEqual((trial(), self.m.read(self.m.STATE + "/update-done")), ("", "107") if good else ("107", ""))
+
+    def test_confirm_locked(self):
+        """加密後要等輸入 PIN。畫面正常時關機，下次再試同一版；畫面不正常或解不開，就回到原本的版本。"""
+        m = self.m
+        for case, last in (("off", "retry"), ("off early", "exit"), ("trouble", "exit"), ("broken", "reboot"), ("unlock", "done")):
+            ran, clock, handler = [], [0], [None]
+            m.STATE, m.RUN = self.dir + f"/s{case}", self.dir + f"/r{case}"
+            m.VAULT_MARK, m.VAULT_OPEN, m.VAULT_TROUBLE = (f"{self.dir}/{case}-{n}" for n in ("mark", "open", "trouble"))
+            m.VERSION_FILE = self.dir + "/version"
+            m.write(m.VERSION_FILE, "129")
+            m.write(m.VAULT_MARK, "")
+            if case == "trouble":
+                m.write(m.VAULT_TROUBLE, "")
+
+            def run(a, **_):
+                ran.append(a[-1] if a[1] == "env" else a[1])
+                return types.SimpleNamespace(returncode=0, stdout="a b \n")
+
+            def sleep(n):
+                clock[0] += n
+                if clock[0] >= {"off": 30, "off early": 6, "trouble": 1000}.get(case, 9e9):
+                    handler[0]()
+                if case == "unlock" and clock[0] >= 1000:      # 等很久才輸入 PIN 也可以
+                    m.write(m.VAULT_OPEN, "")
+            m.subprocess = types.SimpleNamespace(run=run)
+            m.signal = types.SimpleNamespace(SIGTERM=15, SIG_DFL=None, signal=lambda _, f: handler.__setitem__(0, f))
+            m.healthy = lambda: None if case == "broken" else [["1"], ["2"]]
+            m.time = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
+            try:
+                m.confirm()
+            except SystemExit:
+                ran.append("exit")
+            self.assertEqual(ran[1:], {"retry": ["a", "exit"], "exit": ["exit"], "reboot": ["reboot"], "done": [""]}[last], case)
+            if case == "unlock":
+                self.assertGreaterEqual(clock[0], 1060)        # 解鎖後還要再觀察
+                self.assertIsNone(handler[0])
 
     def test_slot(self):
         """開機環境檔要剛好 1024 位元組，GRUB 才認得；兩個開機設定都要能選系統區。"""

@@ -85,7 +85,7 @@ sys.dont_write_bytecode = True
 l = importlib.machinery.SourceFileLoader("ui", "/usr/local/share/surface/phosphor/core.py")
 ui = importlib.util.module_from_spec(importlib.util.spec_from_loader("ui", l)); l.exec_module(ui)
 last = ui.disk_map(ui.run(ui.LSBLK)[1])[1][-1]
-print("map=%s" % ("ok" if last[1] == "資料碟（已加密）" and "剩" in last[3] else last))
+print("map=%s" % ("ok" if last[1] == "資料碟（已加密）" and "剩" in last[3] else repr(last)))
 PY
    next 1; systemctl reboot ;;
 1) have locked_hidden; [ ! -e /dev/mapper/surface-vault ] && echo locked=ok; mountpoint -q /srv/surface || echo disk_locked=ok
@@ -101,7 +101,7 @@ PY
    /usr/local/sbin/surface-slot try && mkdir -p /run/other && mount -o ro /dev/nvme0n1p2 /run/other && mkdir -p /run/x && cp $STEP /var/lib/surface/test-key /run/x
    [ -e /run/other/etc/phosphor-vault ] && [ ! -e /run/other/home/display/.config/pair ] && echo update_clean=ok; umount /run/other
    mount /dev/nvme0n1p2 /run/other; cp /run/x/* /run/other/var/lib/surface/; umount /run/other; systemctl reboot ;;
-2) have locked_new; sleep 5; next 3; systemctl reboot ;;      # 沒有輸入 PIN 就重新開機：不能當成新版壞掉
+2) have locked_new; sleep 25; next 3; systemctl reboot ;;      # 沒有輸入 PIN 就重新開機：不能當成新版壞掉
 3) sleep 8; ok unlock_new '{"do":"unlock","pin":"735190"}'; have kept; disk_on disk_kept
    for i in $(seq 1 150); do [ "$(where)" = "a a " ] && break; sleep 1; done; echo "confirmed=$(where)"
    next 4; echo SCAN-READY; systemctl poweroff ;;
