@@ -21,7 +21,7 @@ signal.signal(signal.SIGINT, on_int); signal.signal(signal.SIGTERM, on_term)
 log("start-cli " + sys.argv[5] if cli else "start-gui")
 while True: time.sleep(.05)
 EOF
-printf '#!/bin/sh\necho front >> "$T/log"\n' > "$T/swaymsg"
+printf '#!/bin/sh\ncase "$*" in *transform*) ;; *) echo front >> "$T/log" ;; esac\n' > "$T/swaymsg"   # 轉向不算回到主畫面
 chmod +x "$T/moonlight" "$T/swaymsg"
 
 SKIP=^$ # 要忽略的紀錄
