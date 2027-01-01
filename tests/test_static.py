@@ -745,6 +745,7 @@ class Browser(unittest.TestCase):
         file.write_text('{"intl": {"accept_languages": "ja"}, "mine": [1], "session": {"restore_on_startup": 5}}', encoding="utf-8")
         m.prepare_brave()
         got = json.loads(file.read_text(encoding="utf-8"))
+        self.assertIs(got["brave"]["enable_window_closing_confirm"], False)     # 返回鍵要能直接關閉
         self.assertEqual((got["intl"]["accept_languages"], got["mine"], got["session"]["restore_on_startup"]), ("ja", [1], 1))
         for broken in ("{oops", '{"download": 3}', "[]"):
             file.write_text(broken, encoding="utf-8")

@@ -264,6 +264,7 @@ def prepare_brave():
         try:
             put("download.default_directory", downloads())
             put("session.restore_on_startup", 1)            # 恢復上次的分頁
+            put("brave.enable_window_closing_confirm", False)   # 有兩個以上分頁時會先問，返回鍵就關不掉
             put("browser.custom_chrome_frame", False)       # 只有一個視窗，不需要最小化和關閉按鈕
             put("intl.accept_languages", "zh-TW,zh,en-US,en", always=False)
             with open(path + ".new", "w", encoding="utf-8") as f:
