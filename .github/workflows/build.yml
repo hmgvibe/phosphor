@@ -86,5 +86,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           v=$((GITHUB_RUN_NUMBER + 100))
-          gh issue create -R "$GITHUB_REPOSITORY" --assignee "$GITHUB_REPOSITORY_OWNER" --title "版本 $v 等待簽章" \
-            --body "每月建置已通過全部測試。確認後在自己的電腦執行 \`python tools/sign-release.py $v\`，才會發布給 Surface。"
+          # GitHub 偶爾會暫時出錯，多試幾次
+          for i in 1 2 3 4 5; do
+            gh issue create -R "$GITHUB_REPOSITORY" --assignee "$GITHUB_REPOSITORY_OWNER" --title "版本 $v 等待簽章" \
+              --body "每月建置已通過全部測試。確認後在自己的電腦執行 \`python tools/sign-release.py $v\`，才會發布給 Surface。" && exit 0
+            sleep 30
+          done
+          exit 1
