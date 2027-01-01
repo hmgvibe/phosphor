@@ -350,6 +350,8 @@ def bar_widths(sizes, width, least=16):
 
 BROWSER_APP = os.path.expanduser("~/.local/share/phosphor/firefox")
 BROWSER_STATUS = os.path.join(RUN_DIR, "surface-browser-status")   # surface-browser：安裝進度或錯誤
+BROWSER_LAST = os.path.join(RUN_DIR, "surface-browser-last")       # surface-browser：上次使用的溫度和解碼方式
+COOL_FILE = os.path.join(CONF, "browser-cool")                     # 內容是 off 時，開著瀏覽器也不限制處理器
 VOLUME_FILE = os.path.join(RUN_DIR, "surface-volume")              # surface-volume：剛調過的音量
 
 
@@ -377,6 +379,18 @@ def browser_state(version, line):
     if version:
         return "on", f"Firefox {version}", "", 1
     return ("error", "沒有裝成功", text, 0) if state == "error" else ("", "還沒有安裝", "", 0)
+
+
+def browser_last(line):
+    """上次使用瀏覽器的成績；不到一分鐘或沒有資料就是空字串。"""
+    try:
+        got = json.loads(line)
+        if got["minutes"] < 1:
+            return ""
+        way = "影片由顯示晶片解碼" if got["video"] else "沒有用到影片硬體解碼"
+        return f"{got['minutes']} 分鐘，最高 {got['hot']} 度，處理器平均 {got['busy']}%，{way}"
+    except (ValueError, KeyError, TypeError):
+        return ""
 
 
 USB_ERROR = "/run/surface-usb-error"      # surface-usb：讀不到或退不出隨身碟的原因

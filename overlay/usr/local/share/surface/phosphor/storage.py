@@ -9,7 +9,7 @@ import time
 from gi.repository import GLib, Gtk, Pango
 
 from . import core
-from .widgets import box, button, choice, label
+from .widgets import box, button, choice, label, switch
 
 
 class Storage:
@@ -203,6 +203,15 @@ class Storage:
                 card("下載的檔案", "存到資料碟的「下載」，主電腦也看得到" if core.read_line(core.DISK_STATUS) else "留在這台 Surface")
                 card("返回主畫面", "短按電源鍵，下次會恢復分頁")
                 card("音量", "開著瀏覽器時按音量鍵")
+                last = core.browser_last(core.read_line(core.BROWSER_LAST))
+                if last:
+                    card("上次使用", last)
+                bar = box(False)
+                bar.add_css_class("bar")
+                bar.append(label("開著瀏覽器時限制處理器速度，網頁會開得稍慢", "state", xalign=0, hexpand=True))
+                bar.append(switch("降溫模式", core.read_line(core.COOL_FILE) != "off",
+                                  lambda on: core.write_line(core.COOL_FILE, "on" if on else "off")))
+                area.append(bar)
                 go = button("打開瀏覽器", start, "main", "go")
                 area.append(go)
 

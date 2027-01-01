@@ -5,6 +5,7 @@
       surface-browser open      打開，直到關閉才結束；同時啟動懸浮鍵盤
       surface-browser close     關閉（下次會恢復分頁）；關不掉時再執行一次就強制結束
 放在使用者自己的資料夾，所以 Firefox 能自行更新，不必等 Phosphor 出新版。更新 Phosphor 時由 surface-slot 帶過去。"""
+import glob
 import hashlib
 import json
 import os
@@ -28,6 +29,9 @@ STATUS = os.path.join(RUN, "surface-browser-status")
 PID = os.path.join(RUN, "surface-browser")            # 存在：瀏覽器開著，內容是程式編號
 CLOSING = os.path.join(RUN, "surface-browser-closing")  # 存在：已經要求關閉過一次
 LOG = os.path.join(HOME, ".local/state/browser.log")
+COOL_FILE = os.path.join(CONF, "surface-display", "browser-cool")   # 內容是 off 時不限制處理器
+COOL_SAVED = os.path.join(RUN, "surface-browser-cpu")   # 限制前的設定，關閉瀏覽器時還原
+LAST = os.path.join(RUN, "surface-browser-last")        # 上次使用的溫度和解碼方式，給主畫面顯示
 SHARED = "/srv/surface/files"                         # 資料碟：放在這裡主電腦也看得到
 VERSIONS = "https://product-details.mozilla.org/1.0/firefox_versions.json"
 RELEASES = "https://archive.mozilla.org/pub/firefox/releases/{}/"
@@ -35,6 +39,9 @@ LANG = "zh-TW"
 MAX_SIZE = 300 << 20
 NEED = 700 << 20    # 安裝時要有的空間：下載檔、解開後的程式和一些餘裕
 CHUNK = 1 << 18
+CPU = "/sys/devices/system/cpu"
+SPEED = 60          # 降溫模式：處理器最高只跑到 60%
+TICK = 10           # 每幾秒看一次溫度
 
 
 class Problem(Exception):
@@ -148,6 +155,7 @@ def preferences(folder):
         "layout.css.devPixelsPerPx": "2.0",       # Sway 不縮放，所以由瀏覽器自己放大
         "browser.uidensity": 2,                   # 工具列用觸控的大小
         "dom.w3c_touch_events.enabled": 1,
+        "media.av1.enabled": False,               # 這顆處理器沒有 AV1 硬體解碼；關掉後網站會改給 VP9、HEVC 或 H.264
         "browser.startup.page": 3,                # 恢復上次的分頁
         "browser.link.open_newwindow.restriction": 0,   # 網頁要另開視窗時改開分頁
         "browser.tabs.warnOnClose": False,
@@ -165,6 +173,94 @@ def prepare():
     with open(os.path.join(PROFILE, "user.js"), "w", encoding="utf-8") as f:
         for name, value in preferences(downloads()).items():
             f.write(f"user_pref({json.dumps(name)}, {json.dumps(value, ensure_ascii=False)});\n")
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write(path, text):
+    try:
+        with open(path, "w", encoding="ascii") as f:
+            f.write(text)
+        return True
+    except OSError:
+        return False
+
+
+def cool():
+    """限制處理器的最高速度，並偏向省電。每次巡查都再套用一次，因為 thermald 也會改。只會調低，不會調高。"""
+    try:
+        saved = json.loads(read(COOL_SAVED))
+    except ValueError:
+        saved = {}
+    before = dict(saved)
+    path = os.path.join(CPU, "intel_pstate/max_perf_pct")
+    now = read(path)
+    if now.isdigit() and int(now) > SPEED and write(path, str(SPEED)):
+        saved.setdefault(path, now)
+    for path in glob.glob(os.path.join(CPU, "cpu[0-9]*/cpufreq/energy_performance_preference")):
+        now = read(path)
+        if now in ("default", "performance", "balance_performance") and write(path, "balance_power"):
+            saved.setdefault(path, now)
+    if saved != before:
+        write(COOL_SAVED, json.dumps(saved))
+
+
+def uncool():
+    try:
+        saved = json.loads(read(COOL_SAVED))
+    except ValueError:
+        return
+    for path, value in saved.items():
+        write(path, value)
+    forget(COOL_SAVED)
+
+
+def video_engine():
+    """Firefox 每個繪圖連線用掉的影片解碼時間（奈秒）。有增加就代表影片由顯示晶片解碼，不是處理器硬算。"""
+    used = {}
+    for exe in glob.glob("/proc/[0-9]*/exe"):
+        try:
+            if not os.readlink(exe).startswith(APP + "/"):
+                continue
+            folder = os.path.dirname(exe)
+            for fd in os.listdir(folder + "/fd"):
+                if os.readlink(f"{folder}/fd/{fd}").startswith("/dev/dri/"):
+                    info = dict(re.findall(r"^(drm-[\w-]+):\s*(\S+)", read(f"{folder}/fdinfo/{fd}"), re.M))
+                    used[info.get("drm-client-id")] = int(info.get("drm-engine-video", 0))
+        except (OSError, ValueError):
+            continue     # 程式剛結束，或不讓別人看
+    return used
+
+
+def watch(browser):
+    """等瀏覽器關閉；期間維持降溫模式，並記下溫度、處理器用量和影片解碼方式。"""
+    began, hot, video, seen, first = time.monotonic(), 0, 0, {}, None
+    while True:
+        if read(COOL_FILE) != "off":
+            cool()
+        temps = [int(t) for t in map(read, glob.glob("/sys/class/thermal/thermal_zone*/temp")) if t.isdigit()]
+        hot = max([hot, *(t // 1000 for t in temps)])
+        ticks = [int(n) for n in read("/proc/stat").partition("\n")[0].split()[1:9]]
+        first = first or ticks
+        now = video_engine()
+        video += sum(max(0, n - seen.get(client, 0)) for client, n in now.items())
+        seen.update(now)
+        try:
+            code = browser.wait(TICK)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    spent = [b - a for a, b in zip(first, ticks)]
+    busy = round(100 * (1 - (spent[3] + spent[4]) / sum(spent))) if sum(spent) > 0 else 0
+    with open(LAST, "w", encoding="ascii") as f:
+        json.dump({"minutes": round((time.monotonic() - began) / 60), "hot": hot, "busy": busy, "video": video > 10 ** 9}, f)
+    return code
 
 
 def open_(*pages):
@@ -187,7 +283,7 @@ def open_(*pages):
             with open(PID, "w", encoding="ascii") as f:
                 f.write(str(browser.pid))
             keyboard = subprocess.Popen(["surface-keyboard"], stdout=log, stderr=log)
-            code = browser.wait()
+            code = watch(browser)
         # 被要求結束（負數）或使用者自己關閉都算正常
         if code > 0:
             raise Problem("Firefox 沒有正常結束，請再打開一次。")
@@ -195,6 +291,7 @@ def open_(*pages):
         if keyboard:
             keyboard.terminate()
             keyboard.wait()
+        uncool()
         forget(PID)
         forget(CLOSING)
         subprocess.run(["swaymsg", "-q", 'workspace number 1; [app_id="tw.surface.display"] focus'], check=False)

@@ -35,7 +35,7 @@ ls "$R"/lib/modules/*surface*/kernel/fs/smb/server/ksmbd.ko* >/dev/null 2>&1 || 
 need etc/phosphor-version
 # 瀏覽器不預裝，但它需要的共用元件、懸浮鍵盤和聲音要在
 for f in usr/local/bin/surface-browser usr/local/bin/surface-keyboard usr/local/bin/surface-volume \
-  etc/firefox/policies/policies.json usr/bin/wpctl usr/bin/pipewire-pulse \
+  etc/firefox/policies/policies.json etc/tmpfiles.d/phosphor-cpu.conf usr/bin/wpctl usr/bin/pipewire-pulse \
   usr/lib/x86_64-linux-gnu/{librime.so.1,libgtk-3.so.0,libasound.so.2,libavcodec.so.61} \
   usr/local/share/surface/rime/{default.yaml,luna_pinyin.schema.yaml}; do need "$f"; done
 # 開機 PIN 與加密。這個檔案一存在就代表已經加密，映像裡不能有

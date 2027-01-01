@@ -26,7 +26,7 @@ cat > "$W/web/t.html" <<'EOF'
 <script>
 let n='',v='';const t=document.querySelector('textarea'),m=document.querySelector('video');
 const show=()=>document.title=`T[${n}${v}${t.value}]`;
-m.ontimeupdate=()=>{if(m.currentTime>1&&m.videoWidth==640&&!v){v='VIDEO ';show()}};
+m.ontimeupdate=()=>{if(m.currentTime>1&&m.videoWidth==640&&!v){v='VIDEO '+(MediaSource.isTypeSupported('video/webm; codecs="av01.0.08M.08"')?'AV1 ':'NOAV1 ')+(MediaSource.isTypeSupported('video/webm; codecs="vp9"')?'VP9 ':'');show()}};
 </script>
 EOF
 # 隨身碟：一個 FAT32 分割區，裡面有中文檔名。虛擬機開著時才插上
@@ -71,6 +71,7 @@ printf 'user_pref("termsofuse.bypassNotification", true);\nuser_pref("browser.pr
 as surface-browser open http://10.0.2.2:18090/t.html > /var/tmp/open.log 2>&1 &
 until_ok page 60 title 'T['
 until_ok video 30 title 'VIDEO'
+until_ok no_av1 5 title 'NOAV1 VP9'
 echo "width=$(tree | python3 -c '
 import json, sys
 def walk(n):
@@ -90,6 +91,7 @@ as wpctl inspect @DEFAULT_AUDIO_SINK@ | grep -E 'node.name|media.class|alsa.card
 as surface-check | grep 喇叭
 echo "mem_open=$(free -m | awk '/^Mem/{print $3}')"
 as surface-browser close; until_ok close 30 no_window
+until_ok last 10 grep -q '"hot"' "$R/surface-browser-last"; cat "$R/surface-browser-last"; echo
 [ -e "$R/surface-browser" ] && echo pid_file=fail || echo pid_file=ok
 [ "$(stat -c %U /home/display/.config/surface-display/rime)" = display ] && echo rime_user=ok
 # 簡體、翻頁和詞庫載入時間
@@ -218,7 +220,7 @@ tr -d '\r' < "$LOG" | sed -n '/^mem_before/,$p'
 bad=0
 check() { grep -qE "^$1" <(tr -d '\r' < "$LOG") || { echo "沒有通過：$1" >&2; bad=1; }; }
 check 'preinstalled=no'
-for t in install window keyboard_running back_key keyboard_ended page video chinese english outside volume close pid_file rime_user script paging remove \
+for t in install window keyboard_running back_key keyboard_ended page video no_av1 last chinese english outside volume close pid_file rime_user script paging remove \
   usb_mount usb_name folder name_keyboard_ended transfer eject unplugged terminal terminal_keyboard terminal_typed terminal_back \
   terminal_keyboard_ended terminal_again terminal_kept terminal_exit terminal_pid; do
   check "$t=ok"

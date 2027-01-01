@@ -707,6 +707,7 @@ class Browser(unittest.TestCase):
         self.m.prepare()
         text = pathlib.Path(self.m.PROFILE, "user.js").read_text(encoding="utf-8")
         self.assertIn('user_pref("browser.startup.page", 3);', text)
+        self.assertIn('user_pref("media.av1.enabled", false);', text)   # Ice Lake 沒有 AV1 硬體解碼
         self.assertIn("Downloads", text)
         for line in text.splitlines():
             self.assertRegex(line, r'^user_pref\("[\w.]+", (\d+|true|false|"[^"]*")\);$')
@@ -719,6 +720,41 @@ class Browser(unittest.TestCase):
         self.assertEqual(s("", '{"state": "downloading", "progress": 0.5, "text": ""}')[:2], ("busy", "正在下載 50%"))
         self.assertEqual(s("", '{"state": "error", "progress": 0, "text": "壞了"}')[0::2], ("error", "壞了"))
         self.assertEqual(s("", "[]")[0], "")
+
+
+    def test_cool(self):
+        """開著時只調低，關閉後還原；thermald 改回去時再套用，不能忘記最初的設定。"""
+        m, cpu = self.m, self.dir / "cpu"
+        m.CPU, m.COOL_SAVED = str(cpu), str(self.dir / "saved")
+        speed, prefer = cpu / "intel_pstate/max_perf_pct", cpu / "cpu0/cpufreq/energy_performance_preference"
+        for f, text in ((speed, "100"), (prefer, "balance_performance")):
+            f.parent.mkdir(parents=True)
+            f.write_text(text + "\n")
+
+        def now():
+            return speed.read_text().strip(), prefer.read_text().strip()
+        m.cool()
+        self.assertEqual(now(), ("60", "balance_power"))
+        speed.write_text("90")
+        m.cool()
+        self.assertEqual(now(), ("60", "balance_power"))
+        m.uncool()
+        self.assertEqual(now(), ("100", "balance_performance"))
+        self.assertFalse(os.path.exists(m.COOL_SAVED))
+        speed.write_text("40")
+        prefer.write_text("power")
+        m.cool()
+        m.uncool()
+        self.assertEqual(now(), ("40", "power"))
+        m.CPU = str(self.dir / "none")     # 虛擬機沒有這些設定
+        m.cool()
+        m.uncool()
+
+    def test_last(self):
+        last = self.ui.browser_last
+        self.assertEqual(last('{"minutes": 15, "hot": 62, "busy": 18, "video": true}'), "15 分鐘，最高 62 度，處理器平均 18%，影片由顯示晶片解碼")
+        for line in ("", "[]", "{}", '{"minutes": 0, "hot": 50, "busy": 1, "video": false}'):
+            self.assertEqual(last(line), "")
 
 
 class Keyboard(unittest.TestCase):
