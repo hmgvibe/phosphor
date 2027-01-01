@@ -79,7 +79,11 @@ pipewire
 pipewire-pulse
 wireplumber
 alsa-ucm-conf
-# 瀏覽器：Firefox 由使用者自己選擇安裝，這裡只有它需要的共用元件
+# 瀏覽器：Brave 由使用者自己選擇安裝（以前裝的 Firefox 也還能用），這裡只有它們需要的共用元件
+libnss3
+libcups2t64
+libatk-bridge2.0-0t64
+libgbm1
 libgtk-3-0t64
 libasound2t64
 libx11-xcb1

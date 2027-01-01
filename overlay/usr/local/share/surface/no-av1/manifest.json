@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Phosphor 影片降溫",
+  "version": "1.0",
+  "description": "這台 Surface 沒有 AV1 硬體解碼。告訴網站不能播 AV1，影片才會由顯示晶片解碼，比較不燙。不讀取也不傳送任何資料。",
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "no-av1.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "world": "MAIN"
+    }
+  ]
+}

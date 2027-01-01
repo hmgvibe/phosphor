@@ -65,6 +65,11 @@ def touch(x, y, wait=.35):
     time.sleep(.16 + wait)
 
 
+def swipe(x0, y0, x1, y1):
+    finger.sendall(f"{int(x0)} {int(y0)} {int(x1)} {int(y1)}\n".encode())
+    time.sleep(1.5)
+
+
 press = [click]     # 目前用滑鼠還是手指
 
 
@@ -111,7 +116,8 @@ shot("start")
 hmp("system_powerdown")   # 短按電源鍵
 reach("TEST-PAGE", 130)
 time.sleep(1)
-click(1368, 800, 2.5)     # 輸入框
+press[0] = touch          # 從這裡開始都用手指
+touch(1368, 800, 2.5)     # 輸入框
 shot("keyboard")
 for ch in "nihao":
     tap(ch)
@@ -126,12 +132,14 @@ tap("c")
 tap("delete")
 reach("english=", 45)
 shot("typed")
-click(400, 400)           # 鍵盤還開著時，網頁其他地方要點得到
+touch(400, 400)           # 鍵盤還開著時，網頁其他地方要點得到
 reach("outside=", 40)
 shot("outside")
+swipe(500, 450, 2300, 450)   # 單指往右滑：上一頁
+reach("swipe=", 40)
+shot("swiped")
 reach("FILES", 90)
 time.sleep(1)
-press[0] = touch          # 從這裡開始都用手指
 touch(2445, 141, 2)       # 菜單
 touch(521, 650, 2)        # 檔案
 shot("files")

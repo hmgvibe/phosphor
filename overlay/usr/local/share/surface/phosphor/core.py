@@ -348,7 +348,8 @@ def bar_widths(sizes, width, least=16):
         small |= new
 
 
-BROWSER_APP = os.path.expanduser("~/.local/share/phosphor/firefox")
+BROWSER_APP = os.path.expanduser("~/.local/share/phosphor/brave")
+FIREFOX_APP = os.path.expanduser("~/.local/share/phosphor/firefox")  # 改用 Brave 以前裝的，還可以打開
 BROWSER_STATUS = os.path.join(RUN_DIR, "surface-browser-status")   # surface-browser：安裝進度或錯誤
 BROWSER_LAST = os.path.join(RUN_DIR, "surface-browser-last")       # surface-browser：上次使用的溫度和解碼方式
 COOL_FILE = os.path.join(CONF, "browser-cool")                     # 內容是 off 時，開著瀏覽器也不限制處理器
@@ -356,7 +357,10 @@ VOLUME_FILE = os.path.join(RUN_DIR, "surface-volume")              # surface-vol
 
 
 def browser_version(app=BROWSER_APP):
-    """已安裝的 Firefox 版本；沒有安裝就是空字串。"""
+    """已安裝的版本；沒有安裝就是空字串。"""
+    version = read_line(os.path.join(app, "phosphor-version"))
+    if version:
+        return version
     try:
         with open(os.path.join(app, "application.ini"), encoding="utf-8", errors="replace") as f:
             m = re.search(r"^Version=([\d.]+)", f.read(), re.M)
@@ -373,11 +377,11 @@ def browser_state(version, line):
     except (ValueError, KeyError, TypeError):
         state, part, text = "", 0, ""
     if state == "downloading":
-        return "busy", f"正在下載 {part:.0%}", "正在從 Mozilla 下載 Firefox…", part * .9
+        return "busy", f"正在下載 {part:.0%}", "正在下載 Brave…", part * .9
     if state == "unpacking":
-        return "busy", "正在安裝", "正在安裝 Firefox…", .92
+        return "busy", "正在安裝", "正在安裝 Brave…", .92
     if version:
-        return "on", f"Firefox {version}", "", 1
+        return "on", f"Brave {version}", "", 1
     return ("error", "沒有裝成功", text, 0) if state == "error" else ("", "還沒有安裝", "", 0)
 
 

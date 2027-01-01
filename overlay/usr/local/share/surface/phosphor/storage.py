@@ -149,12 +149,12 @@ class Storage:
     def browser_page(self):
         area = box(gap=28, margin_top=24)
         self.page("瀏覽器", area)
-        shown, asked = [None], [0]
+        shown = [None]
 
-        def work(command):
+        def work(*command):
             if self.adding:
                 return
-            self.adding = True
+            self.adding = command[0]
             shown[0] = None
 
             def done(result):
@@ -162,11 +162,34 @@ class Storage:
                 if area.get_root():
                     shown[0] = None
                     draw("" if result[0] else result[1][-200:])
-            self.background(lambda: core.run(["surface-browser", command], timeout=None), done)
+            self.background(lambda: core.run(["surface-browser", *command], timeout=None), done)
 
-        def start():
+        def start(*which):
             self.home()    # 關閉瀏覽器後回到主畫面
-            self.session("browser")
+            self.session("browser", *which)
+
+        def dropper(name, *which):
+            """移除的按鈕：10 秒內按兩次才算。"""
+            asked = [0]
+
+            def drop():
+                if time.monotonic() > asked[0]:
+                    asked[0] = time.monotonic() + 10
+                    remove.set_label("再按一次確定移除，書籤和登入狀態也會刪除")
+                    return
+                work("remove", *which)
+                draw()
+            remove = button(f"移除 {name}", drop, "choice")
+            return remove
+
+        def old_browser():
+            """改用 Brave 以前裝的 Firefox：資料還在，留著讓使用者比較或搬書籤。"""
+            if not core.browser_version(core.FIREFOX_APP):
+                return
+            line = box(False, gap=28, homogeneous=True)
+            line.append(button("打開原本的 Firefox", lambda: start("firefox"), "choice"))
+            line.append(dropper("Firefox", "firefox"))
+            area.append(line)
 
         def card(name, text):
             line = box(False, gap=28)
@@ -179,7 +202,7 @@ class Storage:
             version = core.browser_version()
             kind, short, text, part = core.browser_state(version, core.read_line(core.BROWSER_STATUS))
             if self.adding and kind != "busy":     # 剛按下，還沒有進度
-                kind, short, text, part = "busy", "", "正在移除…" if version else "正在準備下載…", 0
+                kind, short, text, part = "busy", "", "正在移除…" if self.adding == "remove" else "正在準備下載…", 0
             elif kind == "busy" and not self.adding:   # 主畫面曾經重新啟動，之前的安裝已經中斷
                 kind, text = "", ""
             if (kind, text) == shown[0]:
@@ -193,13 +216,13 @@ class Storage:
                 area.append(label(text, "state", xalign=0))
                 self.browser_bar = Gtk.ProgressBar(fraction=part)
                 area.append(self.browser_bar)
-                if not version:
+                if self.adding != "remove":
                     area.append(label("可以先離開這一頁，會在背景繼續安裝。", "state", xalign=0))
                 return
             if problem or text:
                 area.append(label(problem or text, "warn", wrap=True, xalign=0))
             if kind == "on":
-                card("版本", f"Firefox {version}，會自動更新")
+                card("版本", f"Brave {version}，會自動更新")
                 card("下載的檔案", "存到資料碟的「下載」，主電腦也看得到" if core.read_line(core.DISK_STATUS) else "留在這台 Surface")
                 card("返回主畫面", "短按電源鍵，下次會恢復分頁")
                 card("音量", "開著瀏覽器時按音量鍵")
@@ -214,26 +237,18 @@ class Storage:
                 area.append(bar)
                 go = button("打開瀏覽器", start, "main", "go")
                 area.append(go)
-
-                def drop():
-                    if time.monotonic() > asked[0]:
-                        asked[0] = time.monotonic() + 10
-                        remove.set_label("再按一次確定移除，書籤和登入狀態也會刪除")
-                        return
-                    work("remove")
-                    draw()
-                remove = button("移除 Firefox", drop, "choice")
-                area.append(remove)
+                area.append(dropper("Brave"))
             else:
                 area.append(label("主電腦沒開的時候，也可以直接在 Surface 上網、看影片。\n"
-                                  "會從 Mozilla 官方網站下載 Firefox 長期支援版，約 90 MB，安裝後占用約 350 MB。\n"
+                                  "會從 Brave 官方的 GitHub 下載，約 220 MB，安裝後占用約 490 MB。內建擋廣告，左右滑動可以換上一頁、下一頁。\n"
                                   "不需要時可以隨時移除。", "state", wrap=True, xalign=0))
 
                 def add():
                     work("install")
                     draw()
-                go = button("安裝 Firefox", add, "main", "go")
+                go = button("安裝 Brave", add, "main", "go")
                 area.append(go)
+            old_browser()
             go.grab_focus()
 
         def refresh():
@@ -331,8 +346,8 @@ class Storage:
                 again()
 
         def view():
-            if not core.browser_version():
-                self.job_note = "要先在「菜單」→「瀏覽器」安裝 Firefox，才能在這裡打開檔案。"
+            if not (core.browser_version() or core.browser_version(core.FIREFOX_APP)):
+                self.job_note = "要先在「菜單」→「瀏覽器」安裝 Brave，才能在這裡打開檔案。"
             elif not self.busy:
                 self.job_note, opening[0] = "正在打開…短按電源鍵可以回到這裡", True
                 self.session("browser", pathlib.Path(picked[0]).as_uri())
@@ -397,7 +412,7 @@ class Storage:
                 put(button("移到這裡" if move else "貼到這裡", paste, "main"))
             elif picked:
                 one = picked[0] if len(picked) == 1 else ""
-                # 有提示時先顯示提示，例如還沒安裝 Firefox
+                # 有提示時先顯示提示，例如還沒安裝瀏覽器
                 put(label(self.job_note or (os.path.basename(one) if one else f"已選 {len(picked)} 個"), "state", xalign=0,
                           hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE))
                 if one and core.files.viewable(one) and not core.files.is_folder(one):

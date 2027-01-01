@@ -297,7 +297,7 @@ def new_key(_):
 
 
 def busy():
-    for name, text in (("moonlight", "請先結束串流。"), ("firefox", "請先關閉瀏覽器。"), ("firefox-bin", "請先關閉瀏覽器。"),
+    for name, text in (("moonlight", "請先結束串流。"), ("brave", "請先關閉瀏覽器。"), ("firefox", "請先關閉瀏覽器。"), ("firefox-bin", "請先關閉瀏覽器。"),
                        ("tmux: server", "終端機還開著，請先打開它並輸入 exit。")):
         if run("pgrep", "-u", USER, "-x", name).returncode == 0:
             return text

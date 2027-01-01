@@ -1,10 +1,13 @@
 #!/usr/bin/python3
-"""瀏覽器：系統沒有預裝 Firefox，由使用者在「瀏覽器」頁自己選擇安裝。
-用法：surface-browser install   從 Mozilla 官網下載 Firefox ESR 並安裝；進度寫在狀態檔，給主畫面顯示
-      surface-browser remove    移除 Firefox，連同書籤和登入狀態；下載的檔案會留著
-      surface-browser open      打開，直到關閉才結束；同時啟動懸浮鍵盤
-      surface-browser close     關閉（下次會恢復分頁）；關不掉時再執行一次就強制結束
-放在使用者自己的資料夾，所以 Firefox 能自行更新，不必等 Phosphor 出新版。更新 Phosphor 時由 surface-slot 帶過去。"""
+"""瀏覽器：系統沒有預裝，由使用者在「瀏覽器」頁自己選擇安裝 Brave。
+用法：surface-browser install          從 Brave 的 GitHub 下載並安裝；進度寫在狀態檔，給主畫面顯示
+      surface-browser update           有新版就先下載好，下次打開時換上；瀏覽器開著時自動執行，每天最多一次
+      surface-browser remove           移除 Brave，連同書籤和登入狀態；下載的檔案會留著
+      surface-browser open [網址]      打開，直到關閉才結束；同時啟動懸浮鍵盤
+      surface-browser close            關閉（下次會恢復分頁）；關不掉時再執行一次就強制結束
+      surface-browser open firefox     以前裝的 Firefox 還可以打開，但不再提供安裝
+      surface-browser remove firefox   移除 Firefox 和它的資料
+放在使用者自己的資料夾，所以不必等 Phosphor 出新版就能更新。更新 Phosphor 時由 surface-slot 帶過去。"""
 import glob
 import hashlib
 import json
@@ -13,17 +16,23 @@ import re
 import shutil
 import signal
 import subprocess
+import stat
 import sys
-import tarfile
 import time
 import urllib.request
+import zipfile
 
 HOME = os.path.expanduser("~")
 CONF = os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config"))
 BASE = os.path.join(HOME, ".local/share/phosphor")
-APP = os.path.join(BASE, "firefox")
-PROFILE = os.path.join(CONF, "phosphor-browser")
-CACHE = os.path.join(HOME, ".cache/phosphor-browser")
+APP = os.path.join(BASE, "brave")
+NEXT = os.path.join(BASE, "brave-next")               # 已經下載好、等著換上的新版
+PROFILE = os.path.join(CONF, "phosphor-brave")
+CACHE = os.path.join(HOME, ".cache/phosphor-brave")
+FIREFOX = os.path.join(BASE, "firefox")               # 改用 Brave 以前裝的
+FIREFOX_PROFILE = os.path.join(CONF, "phosphor-browser")
+FIREFOX_CACHE = os.path.join(HOME, ".cache/phosphor-browser")
+HELPER = "/usr/local/share/surface/no-av1"            # 讓網站不要給 AV1 影片的小擴充功能
 RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 STATUS = os.path.join(RUN, "surface-browser-status")
 PID = os.path.join(RUN, "surface-browser")            # 存在：瀏覽器開著，內容是程式編號
@@ -33,11 +42,12 @@ COOL_FILE = os.path.join(CONF, "surface-display", "browser-cool")   # 內容是 
 COOL_SAVED = os.path.join(RUN, "surface-browser-cpu")   # 限制前的設定，關閉瀏覽器時還原
 LAST = os.path.join(RUN, "surface-browser-last")        # 上次使用的溫度和解碼方式，給主畫面顯示
 SHARED = "/srv/surface/files"                         # 資料碟：放在這裡主電腦也看得到
-VERSIONS = "https://product-details.mozilla.org/1.0/firefox_versions.json"
-RELEASES = "https://archive.mozilla.org/pub/firefox/releases/{}/"
-LANG = "zh-TW"
-MAX_SIZE = 300 << 20
-NEED = 700 << 20    # 安裝時要有的空間：下載檔、解開後的程式和一些餘裕
+VERSIONS = "https://versions.brave.com/latest/release-linux-x64.version"
+RELEASES = "https://github.com/brave/brave-browser/releases/download/v{0}/brave-browser-{0}-linux-amd64.zip"
+MAX_SIZE = 400 << 20
+MAX_UNPACKED = 1500 << 20
+NEED = 1000 << 20   # 安裝時要有的空間：下載檔、解開後的程式和一些餘裕
+CHECK = 20 * 3600   # 隔多久才再檢查一次新版
 CHUNK = 1 << 18
 CPU = "/sys/devices/system/cpu"
 SPEED = 60          # 降溫模式：處理器最高只跑到 60%
@@ -65,31 +75,58 @@ def fetch(url):
     return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "phosphor-browser"}), timeout=30)
 
 
+def version(app=None):
+    return read(os.path.join(app or APP, "phosphor-version"))
+
+
+def newer(a, b):
+    def key(text):
+        return [int(n) for n in text.split(".") if n.isdigit()]
+    return key(a) > key(b)
+
+
 def latest():
-    """長期支援版的最新版本，以及官方公布的 SHA-256。"""
-    with fetch(VERSIONS) as r:
-        version = json.loads(r.read(1 << 16)).get("FIREFOX_ESR", "")
-    if not re.fullmatch(r"\d+(\.\d+){1,2}esr", version):
-        raise Problem("Mozilla 的版本資訊格式不正確，沒有安裝。")
-    name = f"linux-x86_64/{LANG}/firefox-{version}.tar.xz"
-    with fetch(RELEASES.format(version) + "SHA256SUMS") as r:
-        sums = r.read(8 << 20).decode("ascii", "replace")
-    found = re.search(rf"^([0-9a-f]{{64}})  {re.escape(name)}$", sums, re.M)
-    if not found:
-        raise Problem("找不到這個版本的核對碼，沒有安裝。")
-    return RELEASES.format(version) + name, found[1]
+    """最新的正式版。"""
+    try:
+        with fetch(VERSIONS) as r:
+            found = r.read(64).decode("ascii", "replace").strip()
+    except OSError as e:
+        raise Problem(f"連不上 Brave 的網站，請確認網路後再試。（{e}）") from None
+    if not re.fullmatch(r"\d+(\.\d+){2,3}", found):
+        raise Problem("Brave 的版本資訊格式不正確，沒有安裝。")
+    return found
 
 
-def install():
+def unpack(package, folder):
+    """解開 zip。只接受一般檔案和資料夾；執行權限照原檔，但不給特殊權限。"""
+    with zipfile.ZipFile(package) as z:
+        items = z.infolist()
+        if sum(i.file_size for i in items) > MAX_UNPACKED:
+            raise Problem("下載的檔案大小不正確，沒有安裝。")
+        for item in items:
+            mode, parts = item.external_attr >> 16, item.filename.split("/")
+            if item.filename.startswith("/") or ".." in parts or "\\" in item.filename or stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise Problem("下載的檔案內容不正確，沒有安裝。")
+            path = z.extract(item, folder)
+            if not item.is_dir():
+                os.chmod(path, 0o755 if mode & 0o111 else 0o644)
+
+
+def fetch_release(wanted, target, say=lambda state, part=0.0: None):
+    """下載、核對並解開，全部成功才放到 target。"""
+    package, new = os.path.join(CACHE, "brave.zip"), os.path.join(BASE, "new")
     os.makedirs(BASE, exist_ok=True)
     os.makedirs(CACHE, exist_ok=True)
-    package, new = os.path.join(CACHE, "firefox.tar.xz"), os.path.join(BASE, "new")
     shutil.rmtree(new, ignore_errors=True)
+    forget(package)
     if shutil.disk_usage(BASE).free < NEED:
-        raise Problem("空間不足，安裝 Firefox 需要約 700 MB。")
-    status("downloading")
+        raise Problem("空間不足，安裝 Brave 需要約 1 GB 的空間。")
     try:
-        url, want = latest()
+        url = RELEASES.format(wanted)
+        with fetch(url + ".sha256") as r:
+            found = re.match(r"([0-9a-f]{64})\s+\*?(\S+)\s*$", r.read(4096).decode("ascii", "replace"))
+        if not found or found[2] != url.rsplit("/", 1)[1]:
+            raise Problem("找不到這個版本的核對碼，沒有安裝。")
         digest, have = hashlib.sha256(), 0
         with fetch(url) as r, open(package, "wb") as f:
             size = int(r.headers.get("Content-Length") or 0)
@@ -101,24 +138,52 @@ def install():
                     raise Problem("下載的檔案大小不正確，沒有安裝。")
                 f.write(part)
                 digest.update(part)
-                status("downloading", have / size)
-        if digest.hexdigest() != want:
+                say("downloading", have / size)
+        if digest.hexdigest() != found[1]:
             raise Problem("下載的檔案核對不符，沒有安裝。")
-        status("unpacking")
-        with tarfile.open(package, "r:xz") as t:
-            t.extractall(new, filter="data")   # data：不接受跑出資料夾的路徑或特殊檔案
-        if not os.access(os.path.join(new, "firefox", "firefox"), os.X_OK):
+        say("unpacking")
+        unpack(package, new)
+        if not os.path.isfile(os.path.join(new, "brave")):
             raise Problem("下載的檔案內容不正確，沒有安裝。")
-        shutil.rmtree(APP, ignore_errors=True)
-        os.replace(os.path.join(new, "firefox"), APP)
-    except (OSError, ValueError, EOFError, tarfile.TarError) as e:
-        raise Problem(f"無法下載或安裝 Firefox，請確認網路後再試。（{e}）") from None
+        with open(os.path.join(new, "phosphor-version"), "w", encoding="ascii") as f:
+            f.write(wanted + "\n")
+        if hasattr(os, "sync"):
+            os.sync()
+        shutil.rmtree(target, ignore_errors=True)
+        os.replace(new, target)
+    except (OSError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile) as e:
+        raise Problem(f"無法下載或安裝 Brave，請確認網路後再試。（{e}）") from None
     finally:
         forget(package)
         shutil.rmtree(new, ignore_errors=True)
-    if hasattr(os, "sync"):
-        os.sync()
+
+
+def install():
+    status("downloading")
+    fetch_release(latest(), APP, status)
+    shutil.rmtree(NEXT, ignore_errors=True)
     forget(STATUS)
+
+
+def update():
+    """Brave 在 Linux 上不會更新自己，所以由這裡檢查。瀏覽器開著時不能換掉，先放在旁邊。"""
+    mark = os.path.join(CACHE, "checked")
+    if not version() or os.path.exists(mark) and 0 <= time.time() - os.path.getmtime(mark) < CHECK:
+        return
+    wanted = latest()
+    if newer(wanted, version(NEXT) or version()):
+        fetch_release(wanted, NEXT)
+    os.makedirs(CACHE, exist_ok=True)
+    write(mark, wanted)
+
+
+def swap():
+    """換上已經下載好的新版。"""
+    if newer(version(NEXT), version()) and os.path.isfile(os.path.join(NEXT, "brave")):
+        shutil.rmtree(APP, ignore_errors=True)
+        os.replace(NEXT, APP)
+    else:
+        shutil.rmtree(NEXT, ignore_errors=True)
 
 
 def running():
@@ -132,12 +197,13 @@ def running():
         return 0
 
 
-def remove():
+def remove(which="brave"):
     if running():
         raise Problem("請先關閉瀏覽器。")
-    for path in (APP, PROFILE, CACHE):
+    old = which == "firefox"
+    for path in (FIREFOX, FIREFOX_PROFILE, FIREFOX_CACHE) if old else (APP, NEXT, PROFILE, CACHE):
         shutil.rmtree(path, ignore_errors=True)
-    if os.path.exists(APP):
+    if os.path.exists(FIREFOX if old else APP):
         raise Problem("沒有完全移除，請再試一次。")
     forget(STATUS)
 
@@ -149,7 +215,7 @@ def downloads():
     return folder
 
 
-def preferences(folder):
+def firefox_preferences(folder):
     """每次打開都套用的設定；其他設定由使用者在 Firefox 裡自己決定。"""
     return {
         "layout.css.devPixelsPerPx": "2.0",       # Sway 不縮放，所以由瀏覽器自己放大
@@ -162,17 +228,55 @@ def preferences(folder):
         "browser.warnOnQuit": False,
         "browser.download.folderList": 2,
         "browser.download.dir": folder,
-        "browser.cache.disk.parent_directory": CACHE,   # 更新 Phosphor 時不必帶著暫存
+        "browser.cache.disk.parent_directory": FIREFOX_CACHE,   # 更新 Phosphor 時不必帶著暫存
         "browser.cache.disk.smart_size.enabled": False,
         "browser.cache.disk.capacity": 131072,    # 暫存最多 128 MB
     }
 
 
-def prepare():
-    os.makedirs(PROFILE, mode=0o700, exist_ok=True)
-    with open(os.path.join(PROFILE, "user.js"), "w", encoding="utf-8") as f:
-        for name, value in preferences(downloads()).items():
+def prepare_firefox():
+    os.makedirs(FIREFOX_PROFILE, mode=0o700, exist_ok=True)
+    with open(os.path.join(FIREFOX_PROFILE, "user.js"), "w", encoding="utf-8") as f:
+        for name, value in firefox_preferences(downloads()).items():
             f.write(f"user_pref({json.dumps(name)}, {json.dumps(value, ensure_ascii=False)});\n")
+    return [os.path.join(FIREFOX, "firefox"), "--profile", FIREFOX_PROFILE, "--name", "firefox"]
+
+
+def prepare_brave():
+    """先改好 Brave 自己的設定檔，再回傳啟動指令。共用的設定在 /etc/brave/policies。"""
+    folder = os.path.join(PROFILE, "Default")
+    os.makedirs(PROFILE, mode=0o700, exist_ok=True)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):    # 上次沒有正常結束留下的
+        forget(os.path.join(PROFILE, name))
+    path = os.path.join(folder, "Preferences")
+    try:
+        found = json.loads(read(path) or "{}")
+    except ValueError:
+        found = None      # 看不懂就不要動，讓 Brave 自己處理
+    if isinstance(found, dict):
+        def put(name, value, always=True):
+            at, *rest = [found] + name.split(".")
+            for key in rest[:-1]:
+                at = at.setdefault(key, {})
+            if always or rest[-1] not in at:
+                at[rest[-1]] = value
+        try:
+            put("download.default_directory", downloads())
+            put("session.restore_on_startup", 1)            # 恢復上次的分頁
+            put("browser.custom_chrome_frame", False)       # 只有一個視窗，不需要最小化和關閉按鈕
+            put("intl.accept_languages", "zh-TW,zh,en-US,en", always=False)
+            with open(path + ".new", "w", encoding="utf-8") as f:
+                json.dump(found, f, ensure_ascii=False)
+            os.replace(path + ".new", path)
+        except (AttributeError, TypeError):
+            pass
+    return [os.path.join(APP, "brave"), "--user-data-dir=" + PROFILE, "--disk-cache-dir=" + os.path.join(CACHE, "web"),
+            f"--disk-cache-size={128 << 20}", "--ozone-platform=wayland", "--class=brave-browser", "--lang=zh-TW",
+            "--force-device-scale-factor=2",      # Sway 不縮放，所以由瀏覽器自己放大
+            "--touch-events=enabled", "--top-chrome-touch-ui=enabled",   # 分頁和工具列用觸控的大小
+            "--password-store=basic",             # 系統沒有鑰匙圈；開啟加密後，整個個人資料夾都受 PIN 保護
+            "--no-default-browser-check", "--load-extension=" + HELPER]
 
 
 def read(path):
@@ -221,12 +325,12 @@ def uncool():
     forget(COOL_SAVED)
 
 
-def video_engine():
-    """Firefox 每個繪圖連線用掉的影片解碼時間（奈秒）。有增加就代表影片由顯示晶片解碼，不是處理器硬算。"""
+def video_engine(app):
+    """瀏覽器每個繪圖連線用掉的影片解碼時間（奈秒）。有增加就代表影片由顯示晶片解碼，不是處理器硬算。"""
     used = {}
     for exe in glob.glob("/proc/[0-9]*/exe"):
         try:
-            if not os.readlink(exe).startswith(APP + "/"):
+            if not os.readlink(exe).startswith(app + "/"):
                 continue
             folder = os.path.dirname(exe)
             for fd in os.listdir(folder + "/fd"):
@@ -238,7 +342,7 @@ def video_engine():
     return used
 
 
-def watch(browser):
+def watch(browser, app):
     """等瀏覽器關閉；期間維持降溫模式，並記下溫度、處理器用量和影片解碼方式。"""
     began, hot, video, seen, first = time.monotonic(), 0, 0, {}, None
     while True:
@@ -248,7 +352,7 @@ def watch(browser):
         hot = max([hot, *(t // 1000 for t in temps)])
         ticks = [int(n) for n in read("/proc/stat").partition("\n")[0].split()[1:9]]
         first = first or ticks
-        now = video_engine()
+        now = video_engine(app)
         video += sum(max(0, n - seen.get(client, 0)) for client, n in now.items())
         seen.update(now)
         try:
@@ -264,33 +368,39 @@ def watch(browser):
 
 
 def open_(*pages):
-    program = os.path.join(APP, "firefox")
-    if not os.access(program, os.X_OK):
-        raise Problem("還沒有安裝 Firefox。")
     if running():
         raise Problem("瀏覽器已經開著。")
-    prepare()
+    old = pages[:1] == ("firefox",)
+    pages = pages[1:] if old else pages
+    if not old:
+        swap()
+        old = not version() and os.path.exists(FIREFOX)     # 還沒安裝 Brave 時，檔案頁仍然用 Firefox 打開
+    app, cache = (FIREFOX, FIREFOX_CACHE) if old else (APP, CACHE)
+    if not os.access(os.path.join(app, "firefox" if old else "brave"), os.X_OK):
+        raise Problem("還沒有安裝瀏覽器。")
+    for folder in (cache, os.path.dirname(LOG)):
+        os.makedirs(folder, exist_ok=True)
+    command = prepare_firefox() if old else prepare_brave()
     forget(CLOSING)
-    os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    os.makedirs(CACHE, exist_ok=True)
-    env = dict(os.environ, MOZ_ENABLE_WAYLAND="1")
+    env = dict(os.environ, MOZ_ENABLE_WAYLAND="1", LANGUAGE="zh_TW")
     env.pop("GDK_BACKEND", None)
-    keyboard = None
+    helpers = []
     try:
         with open(LOG, "w", encoding="utf-8") as log:
-            browser = subprocess.Popen([program, "--profile", PROFILE, "--name", "firefox", *pages],
-                                       stdout=log, stderr=log, env=env)
+            browser = subprocess.Popen([*command, *pages], stdout=log, stderr=log, env=env)
             with open(PID, "w", encoding="ascii") as f:
                 f.write(str(browser.pid))
-            keyboard = subprocess.Popen(["surface-keyboard"], stdout=log, stderr=log)
-            code = watch(browser)
+            helpers.append(subprocess.Popen(["surface-keyboard"], stdout=log, stderr=log))
+            if not old:
+                helpers.append(subprocess.Popen(["nice", "surface-browser", "update"], stdout=log, stderr=log))
+            code = watch(browser, app)
         # 被要求結束（負數）或使用者自己關閉都算正常
         if code > 0:
-            raise Problem("Firefox 沒有正常結束，請再打開一次。")
+            raise Problem("瀏覽器沒有正常結束，請再打開一次。")
     finally:
-        if keyboard:
-            keyboard.terminate()
-            keyboard.wait()
+        for p in helpers:
+            p.terminate()
+            p.wait()
         uncool()
         forget(PID)
         forget(CLOSING)
@@ -306,23 +416,23 @@ def close():
         return
     with open(CLOSING, "w", encoding="ascii"):
         pass
-    # 用關閉視窗的方式，Firefox 才會存好分頁；還在下載時它會先問
-    subprocess.run(["swaymsg", "-q", '[app_id="(?i)^firefox"] kill'], check=False)
+    # 用關閉視窗的方式，瀏覽器才會存好分頁；還在下載時它會先問
+    subprocess.run(["swaymsg", "-q", '[app_id="(?i)^(firefox|brave)"] kill'], check=False)
 
 
 def main(args):
-    command = {"install": install, "remove": remove, "open": open_, "close": close}.get(args[0] if args else "")
+    command = {"install": install, "update": update, "remove": remove, "open": open_, "close": close}.get(args[0] if args else "")
     if not command:
         sys.exit(__doc__)
     try:
-        if command in (install, remove):
+        if command in (install, update, remove):
             import fcntl
             with open(os.path.join(RUN, "surface-browser-lock"), "w", encoding="ascii") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError:
                     raise Problem("正在安裝或移除，請稍候。") from None
-                command()
+                command(*args[1:])
         else:
             command(*args[1:])
     except Problem as e:

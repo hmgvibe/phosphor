@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 在虛擬機裡測瀏覽器：從畫面上安裝真正的 Firefox，點輸入欄位讓懸浮鍵盤出現，用滑鼠點按鍵輸入中文和英文，
-# 播放 H.264 影片、調音量，再用電源鍵回到主畫面。接著插上隨身碟測「檔案」頁，最後測終端機。需要能連到 mozilla.org。
+# 在虛擬機裡測瀏覽器：從畫面上安裝真正的 Brave，用手指點輸入欄位讓懸浮鍵盤出現，輸入中文和英文，
+# 左右滑動返回上一頁，播放 H.264 影片、調音量，再用電源鍵回到主畫面。接著插上隨身碟測「檔案」頁，最後測終端機。需要能連到 brave.com 和 github.com。
 # 用法：sudo tests/browser-test.sh 映像檔 輸出資料夾
 set -Eeuo pipefail
 IMG=$(realpath "${1:?需要映像檔}")
@@ -22,11 +22,12 @@ ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=30 -t 20 -c:v libx264 -pi
 cat > "$W/web/t.html" <<'EOF'
 <!doctype html><meta charset=utf-8><title>start</title>
 <style>body{margin:0;background:#fff}button,video{position:absolute;top:0;height:200px;width:40%}video{right:0}textarea{position:absolute;top:210px;left:0;width:100%;height:600px;box-sizing:border-box;font-size:24px}</style>
-<button onclick="n='BTN ';show()">button</button><video src=t.mp4 muted autoplay loop></video><textarea oninput="show()"></textarea>
+<button onclick="n='BTN ';history.pushState({},'','#2');show()">button</button><video src=t.mp4 muted autoplay loop></video><textarea oninput="show()"></textarea>
 <script>
 let n='',v='';const t=document.querySelector('textarea'),m=document.querySelector('video');
 const show=()=>document.title=`T[${n}${v}${t.value}]`;
-m.ontimeupdate=()=>{if(m.currentTime>1&&m.videoWidth==640&&!v){v='VIDEO '+(MediaSource.isTypeSupported('video/webm; codecs="av01.0.08M.08"')?'AV1 ':'NOAV1 ')+(MediaSource.isTypeSupported('video/webm; codecs="vp9"')?'VP9 ':'');show()}};
+m.ontimeupdate=()=>{if(m.currentTime>1&&m.videoWidth==640&&!v){v='VIDEO '+(MediaSource.isTypeSupported('video/webm; codecs="av01.0.08M.08"')?'AV1 ':'NOAV1 ')+(MediaSource.isTypeSupported('video/webm; codecs="vp9"')?'VP9 ':'')+'DPR'+devicePixelRatio+' ';show()}};
+onpopstate=()=>{n='BACK ';show()};
 </script>
 EOF
 # 隨身碟：一個 FAT32 分割區，裡面有中文檔名。虛擬機開著時才插上
@@ -51,38 +52,71 @@ until_ok() { # 名稱、最多秒數、指令
   echo "$name=fail"
 }
 title() { tree | grep -qF "$1"; }
-open_window() { tree | grep -qiE '"app_id": "firefox'; }
-no_window() { ! open_window && ! pgrep -u display firefox; }
-APP=/home/display/.local/share/phosphor/firefox
+open_window() { tree | grep -qiE '"app_id": "brave'; }
+no_window() { ! open_window && ! pgrep -u display -x brave; }
+APP=/home/display/.local/share/phosphor/brave
 echo "mem_before=$(free -m | awk '/^Mem/{print $3}')"
 [ -e "$APP" ] && echo preinstalled=yes || echo preinstalled=no
 echo READY
-until_ok install 240 test -x $APP/firefox
-grep -E '^Version' $APP/application.ini; echo "app_mb=$(du -sm $APP | cut -f1) free_mb=$(df -BM --output=avail / | tail -1 | tr -dc 0-9)"
+until_ok install 240 test -x $APP/brave
+echo "Version=$(cat $APP/phosphor-version)"; [ -u $APP/chrome-sandbox ] && echo setuid=fail || echo setuid=ok; echo "app_mb=$(du -sm $APP | cut -f1) free_mb=$(df -BM --output=avail / | tail -1 | tr -dc 0-9)"
 echo INSTALLED
-until_ok window 60 open_window; tree | grep -iE '"app_id": "firefox|"class": "firefox' | sort -u
+until_ok window 60 open_window; tree | grep -iE '"app_id": "brave|"class": "brave' | sort -u
 until_ok keyboard_running 10 pgrep -u display -f surface-keyboard
-sleep 12; echo START-PAGE
+until_ok update 20 test -s /home/display/.cache/phosphor-brave/checked
+sleep 8; echo START-PAGE
 until_ok back_key 30 no_window
 until_ok keyboard_ended 10 sh -c '! pgrep -u display -f surface-keyboard'
 tree | grep -o '"focused": true' | head -1
-# 第二次：測試網頁。第一次會顯示使用條款，要由使用者自己看過再按；測試不替任何人同意，只用 Mozilla 給自動測試的設定略過
-printf 'user_pref("termsofuse.bypassNotification", true);\nuser_pref("browser.preonboarding.enabled", false);\n' >> /home/display/.config/phosphor-browser/prefs.js
+# 假的觸控螢幕：從第二個序列埠讀座標。兩個數字是點一下，四個是從一處滑到另一處
+cat > /var/tmp/touch.py <<'PY'
+import fcntl, struct, time
+SYN, KEY, ABS = 0, 1, 3
+ui = open("/dev/uinput", "wb", buffering=0)
+for request, value in ((0x40045564, KEY), (0x40045564, ABS), (0x40045565, 0x14a), (0x4004556e, 1)):   # 種類、BTN_TOUCH、直接觸控
+    fcntl.ioctl(ui, request, value)
+for code, top, res in ((0, 2735, 10), (1, 1823, 10), (0x2f, 9, 0), (0x35, 2735, 10), (0x36, 1823, 10), (0x39, 65535, 0)):
+    fcntl.ioctl(ui, 0x40045567, code)
+    fcntl.ioctl(ui, 0x401c5504, struct.pack("HHiiiiii", code, 0, 0, 0, top, 0, 0, res))
+fcntl.ioctl(ui, 0x405c5503, struct.pack("HHHH80sI", 3, 1, 1, 1, b"Test touchscreen", 0))
+fcntl.ioctl(ui, 0x5501)
+def send(*events):
+    ui.write(b"".join(struct.pack("llHHi", 0, 0, *e) for e in (*events, (SYN, 0, 0))))
+track = 0
+print("ready", flush=True)
+for line in open("/dev/ttyS1"):
+    x, y, *end = map(int, line.split())
+    track += 1
+    send((ABS, 0x2f, 0), (ABS, 0x39, track), (ABS, 0x35, x), (ABS, 0x36, y), (KEY, 0x14a, 1), (ABS, 0, x), (ABS, 1, y))
+    time.sleep(.07)
+    for i in range(1, 31) if end else ():
+        px, py = x + (end[0] - x) * i // 30, y + (end[1] - y) * i // 30
+        send((ABS, 0x35, px), (ABS, 0x36, py), (ABS, 0, px), (ABS, 1, py))
+        time.sleep(.016)
+    send((ABS, 0x39, -1), (KEY, 0x14a, 0))
+PY
+# 設定把觸控綁在 Surface 的內建螢幕 eDP-1；虛擬機沒有這個螢幕，Sway 會因此停用觸控
+as swaymsg -q 'input type:touch map_to_output *'
+stty -F /dev/ttyS1 raw -echo; python3 /var/tmp/touch.py > /var/tmp/touch.log 2>&1 &
+sleep 3; cat /var/tmp/touch.log; as swaymsg -r -t get_inputs | grep -E '"(identifier|type)"' | paste - - | grep -i touch
+# 第二次：測試網頁
 as surface-browser open http://10.0.2.2:18090/t.html > /var/tmp/open.log 2>&1 &
 until_ok page 60 title 'T['
 until_ok video 30 title 'VIDEO'
 until_ok no_av1 5 title 'NOAV1 VP9'
+until_ok scale 5 title 'DPR2 '
 echo "width=$(tree | python3 -c '
 import json, sys
 def walk(n):
     yield n
     for k in n.get("nodes", []) + n.get("floating_nodes", []): yield from walk(k)
-print([(n["rect"]["width"], n["rect"]["height"]) for n in walk(json.load(sys.stdin)) if "firefox" in str(n.get("app_id")).lower()])')"
+print([(n["rect"]["width"], n["rect"]["height"]) for n in walk(json.load(sys.stdin)) if "brave" in str(n.get("app_id")).lower()])')"
 echo TEST-PAGE
 until_ok chinese 40 title '你好'
 echo CHINESE
 until_ok english 40 title '你好aB]'
 until_ok outside 30 title 'BTN '
+until_ok swipe 30 title 'BACK '
 echo "title: $(tree | grep -F 'T[' | head -1)"
 as wpctl status | sed -n '/Audio/,/Video/p' | head -20
 v() { as wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk '{print $2 * 100}'; }
@@ -109,36 +143,9 @@ print("traditional=%s simplified=%s" % (trad, simp)); print("script=%s" % ("ok" 
 for c in "shi": p.press(c)
 first = p.words[:]; p.turn(False); print("paging=%s %s" % ("ok" if p.words != first and p.page == 1 and len(first) == 8 else "fail", first)); p.clear(); p.close()
 PY
-as surface-browser remove; [ -e $APP ] || [ -e /home/display/.config/phosphor-browser ] && echo remove=fail || echo remove=ok
+as surface-browser remove; [ -e $APP ] || [ -e /home/display/.config/phosphor-brave ] && echo remove=fail || echo remove=ok
 # 檔案頁：插上隨身碟、新增資料夾（用懸浮鍵盤命名）、複製、安全退出
 K=/run/media/surface/PHOTOS
-# 假的觸控螢幕：從第二個序列埠讀座標，點一下
-cat > /var/tmp/touch.py <<'PY'
-import fcntl, struct, time
-SYN, KEY, ABS = 0, 1, 3
-ui = open("/dev/uinput", "wb", buffering=0)
-for request, value in ((0x40045564, KEY), (0x40045564, ABS), (0x40045565, 0x14a), (0x4004556e, 1)):   # 種類、BTN_TOUCH、直接觸控
-    fcntl.ioctl(ui, request, value)
-for code, top, res in ((0, 2735, 10), (1, 1823, 10), (0x2f, 9, 0), (0x35, 2735, 10), (0x36, 1823, 10), (0x39, 65535, 0)):
-    fcntl.ioctl(ui, 0x40045567, code)
-    fcntl.ioctl(ui, 0x401c5504, struct.pack("HHiiiiii", code, 0, 0, 0, top, 0, 0, res))
-fcntl.ioctl(ui, 0x405c5503, struct.pack("HHHH80sI", 3, 1, 1, 1, b"Test touchscreen", 0))
-fcntl.ioctl(ui, 0x5501)
-def send(*events):
-    ui.write(b"".join(struct.pack("llHHi", 0, 0, *e) for e in (*events, (SYN, 0, 0))))
-track = 0
-print("ready", flush=True)
-for line in open("/dev/ttyS1"):
-    x, y = map(int, line.split())
-    track += 1
-    send((ABS, 0x2f, 0), (ABS, 0x39, track), (ABS, 0x35, x), (ABS, 0x36, y), (KEY, 0x14a, 1), (ABS, 0, x), (ABS, 1, y))
-    time.sleep(.07)
-    send((ABS, 0x39, -1), (KEY, 0x14a, 0))
-PY
-# 設定把觸控綁在 Surface 的內建螢幕 eDP-1；虛擬機沒有這個螢幕，Sway 會因此停用觸控
-as swaymsg -q 'input type:touch map_to_output *'
-stty -F /dev/ttyS1 raw -echo; python3 /var/tmp/touch.py > /var/tmp/touch.log 2>&1 &
-sleep 3; cat /var/tmp/touch.log; as swaymsg -r -t get_inputs | grep -E '"(identifier|type)"' | paste - - | grep -i touch
 echo FILES
 until_ok usb_mount 40 mountpoint -q $K
 grep " $K " /proc/mounts; ls -la $K
@@ -220,7 +227,7 @@ tr -d '\r' < "$LOG" | sed -n '/^mem_before/,$p'
 bad=0
 check() { grep -qE "^$1" <(tr -d '\r' < "$LOG") || { echo "沒有通過：$1" >&2; bad=1; }; }
 check 'preinstalled=no'
-for t in install window keyboard_running back_key keyboard_ended page video no_av1 last chinese english outside volume close pid_file rime_user script paging remove \
+for t in install setuid update window keyboard_running back_key keyboard_ended page video no_av1 scale last chinese english outside swipe volume close pid_file rime_user script paging remove \
   usb_mount usb_name folder name_keyboard_ended transfer eject unplugged terminal terminal_keyboard terminal_typed terminal_back \
   terminal_keyboard_ended terminal_again terminal_kept terminal_exit terminal_pid; do
   check "$t=ok"

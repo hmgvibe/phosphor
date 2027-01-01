@@ -21,6 +21,7 @@ import time
 import unittest
 import unittest.mock
 import xml.etree.ElementTree as ET
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OVERLAY = ROOT / "overlay"
@@ -648,79 +649,171 @@ class Browser(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = pathlib.Path(tmp.name)
         self.m = m = load_ui("surface-browser")
-        m.BASE, m.APP = str(self.dir / "base"), str(self.dir / "base/firefox")
-        m.PROFILE, m.CACHE = str(self.dir / "profile"), str(self.dir / "cache")
-        m.STATUS, m.PID, m.CLOSING = (str(self.dir / n) for n in ("status", "pid", "closing"))
-        m.NEED, m.HOME, m.SHARED = 0, str(self.dir), str(self.dir / "srv/files")
+        for name, where in (("BASE", "base"), ("APP", "base/brave"), ("NEXT", "base/brave-next"), ("PROFILE", "profile"), ("CACHE", "cache"),
+                            ("FIREFOX", "base/firefox"), ("FIREFOX_PROFILE", "ff-profile"), ("FIREFOX_CACHE", "ff-cache"), ("HOME", ""),
+                            ("SHARED", "srv/files"), ("STATUS", "status"), ("PID", "pid"), ("CLOSING", "closing"), ("LOG", "log/browser.log"),
+                            ("LAST", "last"), ("COOL_SAVED", "saved"), ("COOL_FILE", "cool")):
+            setattr(m, name, str(self.dir / where))
+        m.NEED = 0
         self.ui = load_ui()
 
-    def package(self, name="firefox/firefox"):
+    def package(self, name="brave", mode=0o104755):
         f = io.BytesIO()
-        with tarfile.open(fileobj=f, mode="w:xz") as t:
-            for n, data in ((name, b"#!/bin/sh"), ("firefox/application.ini", b"[App]\nName=Firefox\nVersion=153.9.0\n")):
-                info = tarfile.TarInfo(n)
-                info.size, info.mode = len(data), 0o755
-                t.addfile(info, io.BytesIO(data))
+        with zipfile.ZipFile(f, "w") as z:
+            for n, how in ((name, mode), ("locales/zh-TW.pak", 0o100644)):
+                info = zipfile.ZipInfo(n)
+                info.external_attr = how << 16
+                z.writestr(info, b"#!/bin/sh")
         return f.getvalue()
 
-    def web(self, data, digest=None, version="153.9.0esr"):
-        asked = []
+    def web(self, data, digest=None, version="1.101.68"):
+        self.asked = []
 
         def fetch(url):
-            asked.append(url)
-            body = json.dumps({"FIREFOX_ESR": version}).encode() if url.endswith(".json") else data
-            if url.endswith("SHA256SUMS"):
-                name = f"linux-x86_64/zh-TW/firefox-{version}.tar.xz"
-                body = f"{'0' * 64}  {name}.asc\n{digest or hashlib.sha256(data).hexdigest()}  {name}\n".encode()
+            self.asked.append(url)
+            body = version.encode() + b"\n" if url.endswith(".version") else data
+            if url.endswith(".sha256"):
+                body = f"{digest or hashlib.sha256(data).hexdigest()}  brave-browser-{version}-linux-amd64.zip\n".encode()
             r = io.BytesIO(body)
             r.headers = {"Content-Length": str(len(body))}
             return r
         self.m.fetch = fetch
-        return asked
 
     def test_install_and_remove(self):
-        asked = self.web(self.package())
+        self.web(self.package())
         self.m.install()
-        self.assertTrue(all(u.startswith(("https://product-details.mozilla.org/", "https://archive.mozilla.org/")) for u in asked))
-        self.assertEqual(self.ui.browser_version(self.m.APP), "153.9.0")
+        self.assertTrue(all(u.startswith(("https://versions.brave.com/", "https://github.com/brave/brave-browser/releases/")) for u in self.asked))
+        self.assertEqual(self.ui.browser_version(self.m.APP), "1.101.68")
         self.assertFalse(os.path.exists(self.m.STATUS))
         self.assertEqual(os.listdir(self.m.CACHE), [])
-        os.makedirs(self.m.PROFILE)
+        if os.name == "posix":
+            self.assertEqual(os.stat(self.m.APP + "/brave").st_mode & 0o7777, 0o755)    # 不能有 setuid
+        mine, old = (self.m.APP, self.m.PROFILE, self.m.CACHE), (self.m.FIREFOX, self.m.FIREFOX_PROFILE, self.m.FIREFOX_CACHE)
+        for d in (*mine, *old):
+            os.makedirs(d, exist_ok=True)
         self.m.remove()
-        self.assertEqual([os.path.exists(p) for p in (self.m.APP, self.m.PROFILE, self.m.CACHE)], [False] * 3)
+        self.assertEqual([os.path.exists(p) for p in (*mine, *old)], [False] * 3 + [True] * 3)    # Firefox 的資料要留著
         self.assertEqual(self.ui.browser_version(self.m.APP), "")
+        self.m.remove("firefox")
+        self.assertEqual([os.path.exists(p) for p in old], [False] * 3)
 
     def test_bad_downloads(self):
         """核對不符、版本奇怪、想寫到別的地方或內容不對，都不能安裝，也不能動到原本的版本。"""
         self.web(self.package())
         self.m.install()
-        for data, digest, version in ((self.package(), "1" * 64, "153.9.0esr"), (self.package(), None, "../x"),
-                                      (self.package("../evil"), None, "154.0esr"), (self.package("firefox/x"), None, "154.0esr"),
-                                      (b"junk", None, "154.0esr")):
+        for data, digest, version in ((self.package(), "1" * 64, "1.101.69"), (self.package(), None, "../x"),
+                                      (self.package("../evil"), None, "1.102.1"), (self.package("/evil"), None, "1.102.1"),
+                                      (self.package("x"), None, "1.102.1"), (self.package(mode=0o120777), None, "1.102.1"),
+                                      (b"junk", None, "1.102.1")):
             with self.subTest(version=version, digest=digest), self.assertRaises(self.m.Problem):
                 self.web(data, digest, version)
                 self.m.install()
-            self.assertEqual(self.ui.browser_version(self.m.APP), "153.9.0")
+            self.assertEqual(self.ui.browser_version(self.m.APP), "1.101.68")
             self.assertFalse((self.dir / "evil").exists() or (self.dir / "base/evil").exists() or (self.dir / "base/new").exists())
 
-    def test_preferences(self):
-        self.m.prepare()
-        text = pathlib.Path(self.m.PROFILE, "user.js").read_text(encoding="utf-8")
-        self.assertIn('user_pref("browser.startup.page", 3);', text)
+    def test_update(self):
+        """開著時只下載到旁邊，下次打開才換上；不降版，也不會一直重新檢查。"""
+        m, mark = self.m, self.dir / "cache/checked"
+        m.update()      # 還沒安裝就什麼都不做
+        self.web(self.package())
+        m.install()
+        m.update()
+        self.assertFalse(os.path.exists(m.NEXT))
+        self.web(self.package(), version="1.102.5")
+        m.update()
+        self.assertEqual(self.asked, [])       # 剛檢查過
+        os.utime(mark, (1, 1))
+        m.update()
+        self.assertEqual((m.version(), m.version(m.NEXT)), ("1.101.68", "1.102.5"))
+        os.utime(mark, (1, 1))
+        m.update()
+        self.assertEqual(len(self.asked), 4)   # 已經下載好的不再下載：第一次 3 個網址，第二次只問版本
+        m.swap()
+        self.assertEqual((m.version(), os.path.exists(m.NEXT)), ("1.102.5", False))
+        self.web(self.package(), version="1.99.9")
+        os.utime(mark, (1, 1))
+        m.update()
+        m.swap()
+        self.assertEqual(m.version(), "1.102.5")
+
+    def test_settings(self):
+        """每次打開只改需要的幾項，其他設定不動；設定檔壞掉時不能蓋掉它。"""
+        m, file = self.m, self.dir / "profile/Default/Preferences"
+        command = m.prepare_brave()
+        self.assertIn("--force-device-scale-factor=2", command)
+        self.assertIn("Downloads", json.loads(file.read_text(encoding="utf-8"))["download"]["default_directory"])
+        file.write_text('{"intl": {"accept_languages": "ja"}, "mine": [1], "session": {"restore_on_startup": 5}}', encoding="utf-8")
+        m.prepare_brave()
+        got = json.loads(file.read_text(encoding="utf-8"))
+        self.assertEqual((got["intl"]["accept_languages"], got["mine"], got["session"]["restore_on_startup"]), ("ja", [1], 1))
+        for broken in ("{oops", '{"download": 3}', "[]"):
+            file.write_text(broken, encoding="utf-8")
+            m.prepare_brave()
+            self.assertEqual(file.read_text(encoding="utf-8"), broken)
+        m.prepare_firefox()
+        text = pathlib.Path(m.FIREFOX_PROFILE, "user.js").read_text(encoding="utf-8")
         self.assertIn('user_pref("media.av1.enabled", false);', text)   # Ice Lake 沒有 AV1 硬體解碼
-        self.assertIn("Downloads", text)
         for line in text.splitlines():
             self.assertRegex(line, r'^user_pref\("[\w.]+", (\d+|true|false|"[^"]*")\);$')
-        json.loads((OVERLAY / "etc/firefox/policies/policies.json").read_text())
+        for name in ("etc/firefox/policies/policies.json", "etc/brave/policies/managed/phosphor.json", "usr/local/share/surface/no-av1/manifest.json"):
+            json.loads((OVERLAY / name).read_text(encoding="utf-8"))
+
+    def test_which(self):
+        """有 Brave 就用 Brave；只有 Firefox 時檔案頁還能用；指定 firefox 時不受影響。"""
+        m, ran = self.m, []
+
+        class Process:
+            pid = 1
+
+            def __init__(self, command, **kw):
+                ran.append(command)
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+        m.subprocess = types.SimpleNamespace(Popen=Process, run=lambda *a, **k: None, TimeoutExpired=TimeoutError)
+        m.running = lambda: 0
+        with self.assertRaises(m.Problem):
+            m.open_()
+        for folder, name in ((m.FIREFOX, "firefox"), (m.APP, "brave")):
+            os.makedirs(folder)
+            for n, text in ((name, ""), ("phosphor-version", "1.0")):
+                pathlib.Path(folder, n).write_text(text)
+            os.chmod(os.path.join(folder, name), 0o755)
+            ran.clear()
+            m.open_("file:///a")
+            self.assertEqual((ran[0][0], ran[0][-1]), (os.path.join(folder, name), "file:///a"))
+        ran.clear()
+        m.open_("firefox")
+        self.assertEqual(ran[0][0], os.path.join(m.FIREFOX, "firefox"))
+        self.assertNotIn("firefox", ran[0][5:])
+        self.assertFalse(any("update" in c for c in ran))
 
     def test_state(self):
         s = self.ui.browser_state
         self.assertEqual(s("", "")[:2], ("", "還沒有安裝"))
-        self.assertEqual(s("153.9.0", "")[:2], ("on", "Firefox 153.9.0"))
+        self.assertEqual(s("1.101.68", "")[:2], ("on", "Brave 1.101.68"))
         self.assertEqual(s("", '{"state": "downloading", "progress": 0.5, "text": ""}')[:2], ("busy", "正在下載 50%"))
         self.assertEqual(s("", '{"state": "error", "progress": 0, "text": "壞了"}')[0::2], ("error", "壞了"))
         self.assertEqual(s("", "[]")[0], "")
 
+    @unittest.skipUnless(shutil.which("node"), "沒有 node")
+    def test_no_av1(self):
+        """只擋 AV1，其他格式照原本的回答。"""
+        script = (OVERLAY / "usr/local/share/surface/no-av1/no-av1.js").read_text(encoding="utf-8")
+        before = """globalThis.MediaSource = class { static isTypeSupported(t) { return true; } };
+globalThis.HTMLMediaElement = class { canPlayType(t) { return 'probably'; } };
+globalThis.MediaCapabilities = class { decodingInfo(c) { return Promise.resolve({ supported: true }); } };
+"""
+        after = """
+const a = 'video/mp4; codecs="av01.0.08M.08"', b = 'video/webm; codecs="vp9"', e = new HTMLMediaElement(), m = new MediaCapabilities();
+Promise.all([a, b].map((t) => m.decodingInfo({ type: 'media-source', video: { contentType: t } }))).then((r) => console.log(JSON.stringify(
+  [MediaSource.isTypeSupported(a), MediaSource.isTypeSupported(b), e.canPlayType(a), e.canPlayType(b), r[0].supported, r[1].supported])));
+"""
+        out = subprocess.run(["node", "-e", before + script + after], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        self.assertEqual(json.loads(out), [False, True, "", "probably", False, True])
 
     def test_cool(self):
         """開著時只調低，關閉後還原；thermald 改回去時再套用，不能忘記最初的設定。"""
@@ -1133,6 +1226,122 @@ class Modules(unittest.TestCase):
                          and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"}
         self.assertEqual(len(methods), len(set(methods)), "不同檔案有同名的方法")
         self.assertLessEqual(used, set(methods) | {"set_child"})
+
+    def test_no_undefined(self):
+        """用到的名稱都要先定義或引用，不然打開那一頁才會出錯。"""
+        import builtins
+        import dis
+        for p in UI.glob("*.py"):
+            code = compile(p.read_text(encoding="utf-8"), p.name, "exec")
+            made = {i.argval for i in dis.get_instructions(code) if i.opname in ("STORE_NAME", "STORE_GLOBAL")} | set(dir(builtins)) | {"__file__", "__name__"}
+            todo = [code]
+            while todo:
+                c = todo.pop()
+                todo += [x for x in c.co_consts if isinstance(x, types.CodeType)]
+                made |= {i.argval for i in dis.get_instructions(c) if i.opname == "STORE_GLOBAL"}
+                wrong = {i.argval for i in dis.get_instructions(c) if i.opname == "LOAD_GLOBAL"} - made
+                self.assertEqual(wrong, set(), f"{p.name} 的 {c.co_name}")
+
+
+class BrowserPage(unittest.TestCase):
+    """用假的 GTK 走過「瀏覽器」頁：安裝、進度、打開、移除，以及留著的 Firefox。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = tmp.name
+        with unittest.mock.patch.dict(sys.modules), unittest.mock.patch.object(sys, "path", [str(UI.parent), str(ROOT / "tests"), *sys.path]):
+            import fakegtk
+            fakegtk.install()
+            from phosphor import core, storage
+        self.gtk, self.core = fakegtk, core
+        fakegtk.timers.clear()
+        for name in ("BROWSER_APP", "FIREFOX_APP", "BROWSER_STATUS", "BROWSER_LAST", "COOL_FILE", "DISK_STATUS"):
+            setattr(core, name, os.path.join(d, name))
+        core.browser_version.__defaults__ = (core.BROWSER_APP,)
+        self.ran, self.waiting, self.sessions = [], [], []
+        core.run = lambda args, **k: (self.ran.append(args[1:]), (True, ""))[1]
+        test = self
+
+        class Page(storage.Storage):
+            adding = False
+
+            def page(self, title, area, *a, **k):
+                self.win = fakegtk.Widget()
+                self.win.top = True
+                self.win.append(area)
+
+            def background(self, work, done):
+                test.waiting.append(lambda: done(work()))
+
+            def home(self):
+                pass
+
+            def session(self, *args):
+                test.sessions.append(args)
+        self.app = Page()
+
+    def have(self, app, version):
+        os.makedirs(app, exist_ok=True)
+        pathlib.Path(app, "phosphor-version").write_text(version)
+
+    def status(self, **got):
+        pathlib.Path(self.core.BROWSER_STATUS).write_text(json.dumps({"progress": 0, "text": "", **got}), encoding="utf-8")
+        self.gtk.tick()
+
+    def test_install(self):
+        app = self.app
+        app.browser_page()
+        self.assertNotIn("打開原本的 Firefox", app.win.texts())
+        app.win.click("安裝 Brave")
+        self.assertIn("正在準備下載…", app.win.texts())
+        self.status(state="downloading", progress=.5)
+        self.assertIn("正在下載 Brave…", app.win.texts())
+        self.status(state="downloading", progress=.6)
+        self.assertAlmostEqual(app.browser_bar.k["fraction"], .54)
+        os.remove(self.core.BROWSER_STATUS)
+        self.have(self.core.BROWSER_APP, "1.101.68")
+        self.waiting.pop()()
+        self.assertEqual(self.ran, [["install"]])
+        self.assertIn("Brave 1.101.68，會自動更新", app.win.texts())
+        app.win.click("打開瀏覽器")
+        self.assertEqual(self.sessions, [("browser",)])
+        app.win.click("移除 Brave")
+        self.assertEqual(self.waiting, [])      # 第一次只是確認
+        app.win.click("再按一次確定移除，書籤和登入狀態也會刪除")
+        self.assertIn("正在移除…", app.win.texts())
+        self.waiting.pop()()
+        self.assertEqual(self.ran[-1], ["remove"])
+
+    def test_failed(self):
+        self.app.browser_page()
+        self.app.win.click("安裝 Brave")
+        self.status(state="error", text="空間不足")
+        self.core.run = lambda *a, **k: (False, "空間不足")
+        self.waiting.pop()()
+        self.assertEqual({"空間不足", "安裝 Brave"} - set(self.app.win.texts()), set())
+
+    def test_firefox_kept(self):
+        self.have(self.core.FIREFOX_APP, "153.9.0")
+        self.app.browser_page()
+        self.assertIn("安裝 Brave", self.app.win.texts())
+        self.app.win.click("打開原本的 Firefox")
+        self.assertEqual(self.sessions, [("browser", "firefox")])
+        self.app.win.click("移除 Firefox")
+        self.app.win.click("再按一次確定移除，書籤和登入狀態也會刪除")
+        self.assertIn("正在移除…", self.app.win.texts())
+        self.waiting.pop()()
+        self.assertEqual(self.ran, [["remove", "firefox"]])
+
+    def test_cool_and_last(self):
+        self.have(self.core.BROWSER_APP, "1.101.68")
+        pathlib.Path(self.core.BROWSER_LAST).write_text('{"minutes": 15, "hot": 62, "busy": 18, "video": true}')
+        self.app.browser_page()
+        self.assertIn("15 分鐘，最高 62 度，處理器平均 18%，影片由顯示晶片解碼", self.app.win.texts())
+        toggle = next(w for w in self.app.win.walk() if "toggled" in w.handlers)
+        self.assertTrue(toggle.get_active())
+        toggle.set_active(False)
+        self.assertEqual(self.core.read_line(self.core.COOL_FILE), "off")
 
 
 class Ui(unittest.TestCase):

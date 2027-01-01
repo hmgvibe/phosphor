@@ -39,10 +39,10 @@ sudo ./build.sh
 - **短按電源鍵**是返回鍵：串流 → Moonlight → 主畫面。快速連按兩下會直接關閉 Moonlight。
 - 串流的聲音只從主電腦出；Surface 只有開著瀏覽器時才出聲。
 - **音量鍵**調整 Surface 的螢幕亮度；瀏覽器開著時改為調音量。
-- **瀏覽器**：沒有預裝。到「菜單」→「瀏覽器」按「安裝 Firefox」，會從 Mozilla 官網下載長期支援版（約 90 MB，安裝後約 350 MB），之後由 Firefox 自己更新。短按電源鍵關閉並回到主畫面，下次恢復分頁；關不掉時再按一次會強制結束。下載的檔案存到資料碟的「下載」，沒有資料碟就留在 `~/Downloads`。更新 Phosphor 時，Firefox、書籤、登入狀態和下載的檔案都會帶過去。同一頁可以移除。
-- **看影片的發熱**：Firefox 不再接受 AV1，因為 Surface Pro 7 的顯示晶片不能解 AV1，只能靠處理器硬算；網站會改給 VP9、HEVC 或 H.264。開著瀏覽器時，「降溫模式」把處理器最高速度限制在 60%，關閉後還原；可以在「瀏覽器」頁關掉。用超過一分鐘後，那一頁會顯示上次的最高溫度，以及影片是不是由顯示晶片解碼。
+- **瀏覽器**：沒有預裝。到「菜單」→「瀏覽器」按「安裝 Brave」，會從 Brave 官方的 GitHub 下載（約 220 MB，安裝後約 490 MB）。單指左右滑動可以換上一頁、下一頁，內建擋廣告。開著時每天檢查一次新版，下載好後在下次打開時換上。短按電源鍵關閉並回到主畫面，下次恢復分頁；關不掉時再按一次會強制結束。以前裝的 Firefox 和資料會留著，可以在同一頁打開或移除。
+- **看影片的發熱**：瀏覽器會告訴網站不能播 AV1，因為 Surface Pro 7 的顯示晶片不能解 AV1，只能靠處理器硬算；網站會改給 VP9、HEVC 或 H.264。開著瀏覽器時，「降溫模式」把處理器最高速度限制在 60%，關閉後還原；可以在「瀏覽器」頁關掉。用超過一分鐘後，那一頁會顯示上次的最高溫度，以及影片是不是由顯示晶片解碼。
 - **懸浮鍵盤**：在瀏覽器裡碰到輸入欄位就會出現，按住上方可以拖動。支援拼音（繁體、簡體）、英文、符號、方向鍵和複製貼上；網址、密碼這類欄位先用英文。按「收起」後會留下小按鈕，要用時再按。
-- **檔案**：「菜單」→「檔案」可以瀏覽下載、資料碟和隨身碟（FAT32、exFAT、NTFS），能打開、複製、移動、改名、新增資料夾和刪除。刪除不能復原。拔掉隨身碟前先按「安全退出隨身碟」。圖片、PDF、影片等由 Firefox 打開，要先安裝。
+- **檔案**：「菜單」→「檔案」可以瀏覽下載、資料碟和隨身碟（FAT32、exFAT、NTFS），能打開、複製、移動、改名、新增資料夾和刪除。刪除不能復原。拔掉隨身碟前先按「安全退出隨身碟」。圖片、PDF、影片等由瀏覽器打開，要先安裝。
 - **終端機**：「菜單」→「系統檢查與更新」→「終端機」。懸浮鍵盤多了 Esc、Tab、Ctrl 和方向鍵。短按電源鍵只是收起畫面，正在執行的工作會繼續；輸入 `exit` 才會結束。使用一般權限，沒有管理員密碼，所以不能安裝套件。更新系統時，只保留「檔案」頁看得到的檔案。
 - **自動連線**：主電腦上線就自動亮屏並連線，用上次選的畫質。「菜單」裡的「自動連線」可以關掉。按電源鍵離開後不會自動連回去，直到主電腦重新上線、熄屏後再碰一下，或自己按「連線」。連續失敗 3 次後，改成每 5 分鐘試一次；熄屏時會等有畫面才亮。
 - **畫質**：省頻寬、全解析度、文字、最清晰。「文字」的清晰度和「最清晰」一樣（4:4:4），但每秒 30 幀、最多 40 Mbps，適合看文件和寫程式。串流超過 1 分鐘而且有 3% 以上的畫面沒顯示出來時，主畫面會建議換哪一檔。
@@ -82,7 +82,7 @@ sudo ./build.sh
 - **加密**：`surface-vault`（root，由 `/run/surface-vault.sock` 啟動，只有 display 能連）。LUKS2，鑰匙用 `systemd-cryptenroll` 交給 TPM，要有 PIN 才能取得，猜錯次數由 TPM 限制；沒有綁定 PCR，因為更新會改變開機狀態。解鎖後掛載在 `/run/vault`，再把個人資料放回原本的位置。`/etc/phosphor-vault` 存在就代表已加密，換版本時只帶這個標記，不會把個人資料複製到系統區。
 - **開機動畫**：Plymouth 主題，由 `tools/make-splash.py` 產生，改設計後重新執行再提交。`phosphor-handover` 會等動畫播完才交接，最後一張留到 Sway 接手；15 秒沒接手就改顯示文字。要看完整開機訊息，在開機選單按 `e`，刪掉 `quiet splash` 並加上 `nosplash`。
 - **更新隨身碟時保留設定**：`tools/backup-settings.py` 從舊隨身碟取出 Wi-Fi、配對和畫質，`tools/add-settings.py` 放進新映像，第一次開機自動還原。這兩步都在自己的電腦上做，含設定的檔案不要上傳。
-- **瀏覽器**：`surface-browser` 負責安裝、移除、打開和關閉，程式在 `~/.local/share/phosphor/firefox`，個人資料在 `~/.config/phosphor-browser`；共用設定在 `/etc/firefox/policies/policies.json`。下載走 HTTPS，並核對 Mozilla 公布的 SHA-256。
+- **瀏覽器**：`surface-browser` 負責安裝、更新、移除、打開和關閉，程式在 `~/.local/share/phosphor/brave`，個人資料在 `~/.config/phosphor-brave`；共用設定在 `/etc/brave/policies/managed/phosphor.json`（關閉獎勵、錢包、VPN、AI 和使用統計）。下載走 HTTPS，並核對官方公布的 SHA-256。`share/surface/no-av1` 是用 `--load-extension` 載入的小擴充功能，只負責回答「不能播 AV1」。Firefox 改用 `media.av1.enabled=false`。
 - **降溫模式**：`surface-browser` 開著時調低 `intel_pstate/max_perf_pct` 和各核心的 `energy_performance_preference`，權限由 `/etc/tmpfiles.d/phosphor-cpu.conf` 開放給 video 群組。影片是否用硬體解碼，是看 `/proc/<pid>/fdinfo` 的 `drm-engine-video` 有沒有增加。
 - **懸浮鍵盤**：`surface-keyboard`，在瀏覽器、終端機和替檔案命名時使用。用 `input-method-v2` 送中文、`virtual-keyboard-v1` 送按鍵，拼音由 librime 處理；選字習慣存在 `~/.config/surface-display/rime`，不會傳出去。
 - **檔案**：畫面在 `phosphor/storage.py`，動作在 `share/surface/files.py`。跨裝置移動會先完整複製再刪除原檔；沒複製完的檔案以 `.複製中-` 開頭，失敗或取消時清掉。隨身碟由 `surface-usb`（root）掛載到 `/run/media/surface`，不碰內建硬碟和開機用的隨身碟。

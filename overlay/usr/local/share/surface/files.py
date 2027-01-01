@@ -7,7 +7,7 @@ SHARED = "/srv/surface/files"          # 資料碟，主電腦看到的也是這
 MEDIA = "/run/media/surface"           # 隨身碟，由 surface-usb 掛載
 PART = ".複製中-"                      # 還沒複製完的檔案先用這個開頭，中斷時才不會誤認為完整
 LIMIT = 500                            # 一次最多顯示幾個
-# Firefox 能直接顯示或播放的種類
+# 瀏覽器能直接顯示或播放的種類
 VIEWABLE = set("pdf png jpg jpeg gif webp avif bmp svg ico mp4 m4v webm ogv mp3 m4a ogg opus wav flac "
                "txt log html htm json xml".split())
 
