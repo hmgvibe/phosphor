@@ -1670,6 +1670,50 @@ class Together(_Pages, unittest.TestCase):
         app.mate_second()
         self.assertNotIn("timer", app.floats)
 
+    def test_stopwatch(self):
+        """正計時只有數字，和倒計時各走各的；看別張卡片時，圖示換成正在走的那個。"""
+        fake, app, _ = self.start(card="timer")
+        fake.win.click("正計時")
+        self.shows(fake, "00:00", "開始")
+        self.assertFalse({"5", "自訂", "25 分鐘"} & set(fake.win.texts()))
+        fake.win.click("開始")
+        fake.clock += 3700
+        app.mate_second()
+        self.shows(fake, "1:01:40", "暫停", "重設")
+        app.mate_pick("card", "todo")
+        self.shows(fake, "1:01:40")
+        app.mate_pick("card", "timer")                 # 回來還是正計時
+        fake.win.click("暫停")
+        fake.clock += 50
+        app.mate_second()
+        self.shows(fake, "1:01:40", "繼續")
+        fake.win.click("倒計時")
+        self.shows(fake, "25:00", "25 分鐘")
+        fake.win.click("正計時")
+        fake.win.click("重設")
+        self.shows(fake, "00:00", "開始")
+
+    def test_custom_length(self):
+        """自訂時長：按住箭頭連續跳，超過就從頭，全部是 0 不能設定。"""
+        fake, app, _ = self.start(card="timer")
+        press = lambda tip, n=1: [next(w for w in fake.win.walk() if w.k.get("tooltip_text") == tip).controllers[-1].emit(e, 0, 0)
+                                  for _ in range(n) for e in ("drag-begin", "drag-end")]
+        fake.win.click("自訂")
+        press("分減一", 25)
+        self.shows(fake, "至少 1 秒")
+        press("分減一")
+        press("秒加一", 30)
+        press("時加一")
+        self.shows(fake, "1 小時 59 分 30 秒")
+        fake.win.click("設定")
+        self.shows(fake, "1:59:30", "開始")
+        fake.win.click("開始")
+        fake.clock += 7170
+        app.mate_second()
+        self.assertIn("1 小時 59 分 30 秒到了", app.floats["timer"].texts())
+        mate = sys.modules["phosphor.mate"]
+        self.assertEqual([mate.span_text(n) for n in (1500, 210, 3600, 45)], ["25 分鐘", "3 分 30 秒", "1 小時", "45 秒"])
+
     def test_lyrics(self):
         mate = (self.start(), sys.modules["phosphor.mate"])[1]
         lines = mate.parse_lyrics("[ar:某人]\n[00:12.50]第一句\n[00:20][01:20.1]副歌\n[00:15]\n[00:16]\n沒有時間的")

@@ -69,7 +69,7 @@ tr -d '\r' < "$LOG" | sed -n '/MATE-BEGIN/,/MATE-DONE/p'
 text() { tr -d '\r' < "$LOG" | sed -n '/MATE-BEGIN/,$p'; }
 check() { grep -qE "^$1" <(text) || { echo "沒有通過：$1" >&2; bad=1; }; }
 if text | grep -E '^page_.*=fail|CRITICAL|Gtk-WARNING|Theme pars|Traceback|^stopped='; then echo '沒有通過：上面這些頁面或警告' >&2; bad=1; fi
-[ "$(text | grep -c '^page_.*=ok')" -ge 38 ] || { echo '沒有通過：有頁面沒走到' >&2; bad=1; }
+[ "$(text | grep -c '^page_.*=ok')" -ge 42 ] || { echo '沒有通過：有頁面沒走到' >&2; bad=1; }
 check 'font=.*SourceSans3.*Light'
 check 'font_default=.*NotoSansCJK'      # 其他頁面的英數字不能換掉
 for t in swipe_up swipe_down swipe_card typing typing_done swipe_page entry paired link turn tap leave; do check "$t=ok"; done

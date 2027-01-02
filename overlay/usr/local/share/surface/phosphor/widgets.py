@@ -214,7 +214,11 @@ def segments(options, chosen, changed):
 
 def key(text, action, *css, repeat=False, on_release=False):
     """鍵盤按鍵。一碰到就輸入，不等放開，打快時才不會漏字；會換頁的按鍵才等放開。"""
-    w = label(text, "key", *css, hexpand=True)
+    return press(label(text, "key", *css, hexpand=True), action, repeat, on_release)
+
+
+def press(w, action, repeat=False, on_release=False):
+    """讓 w 一碰到就執行 action。repeat：按住時連續執行。"""
     timer = [0]
 
     def again():

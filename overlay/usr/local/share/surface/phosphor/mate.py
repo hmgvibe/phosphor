@@ -25,6 +25,14 @@ def clock_text(seconds):
     return f"{hours}:{seconds % 60:02}"
 
 
+def span_text(seconds):
+    """計時器的長度：25 分鐘、3 分 30 秒、1 小時 5 分。"""
+    h, m, s = seconds // 3600, seconds // 60 % 60, seconds % 60
+    if m and not h and not s:
+        return f"{m} 分鐘"
+    return " ".join(f"{n} {unit}" for n, unit in ((h, "小時"), (m, "分"), (s, "秒")) if n)
+
+
 def length_text(minutes):
     return (f"{minutes // 60} 小時 " if minutes >= 60 else "") + f"{minutes % 60} 分"
 
@@ -95,18 +103,18 @@ class Notebook:
 
 
 class Countdown:
-    """計時器。now 是單調時鐘的秒數。"""
+    """倒計時。now 是單調時鐘的秒數。"""
 
-    def __init__(self, minutes=25):
-        self.total = self.left = minutes * 60
+    def __init__(self, total=25 * 60):
+        self.total = self.left = total
         self.end = None
 
     @property
     def running(self):
         return self.end is not None
 
-    def set(self, minutes):
-        self.total = self.left = minutes * 60
+    def set(self, total):
+        self.total = self.left = total
         self.end = None
 
     def toggle(self, now):
@@ -116,7 +124,7 @@ class Countdown:
             self.end = now + (self.left or self.total)
 
     def reset(self):
-        self.set(self.total // 60)
+        self.set(self.total)
 
     def seconds(self, now):
         return max(0, round(self.end - now)) if self.running else self.left
@@ -127,6 +135,29 @@ class Countdown:
             self.left, self.end = 0, None
             return True
         return False
+
+
+class Stopwatch:
+    """正計時。用法和 Countdown 一樣。"""
+
+    def __init__(self):
+        self.reset()
+
+    @property
+    def running(self):
+        return self.began is not None
+
+    def toggle(self, now):
+        if self.running:
+            self.past, self.began = now - self.began, None
+        else:
+            self.began = now - self.past
+
+    def reset(self):
+        self.past, self.began = 0, None
+
+    def seconds(self, now):
+        return int(now - self.began if self.running else self.past)
 
 
 class Run:
@@ -272,7 +303,7 @@ class Mate:
     REPORT = 600         # 賽後報告在「自動」裡最多停留多久
 
     def __init__(self, path=None):
-        self.book, self.timer = Notebook(path), Countdown()
+        self.book, self.timer, self.watch = Notebook(path), Countdown(), Stopwatch()
         self.online, self.name = False, ""
         self.run = self.ended = None
         self.media, self.media_at, self.paused = None, 0, 0

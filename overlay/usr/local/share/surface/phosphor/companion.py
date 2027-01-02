@@ -26,7 +26,7 @@ class Companion:
         self.stop_camera()
         if not self.mate:            # 解鎖以後才讀得到存檔
             self.mate = mate.Mate(os.path.join(core.CONF, "companion.json"))
-        self.duo = {"pick": "auto", "card": "todo", "tool": "note", "face": None, "open": False, "place": "pc", "form": None, "sure": None, "focus": None, "subject": None,
+        self.duo = {"pick": "auto", "card": "todo", "way": "down", "tool": "note", "face": None, "open": False, "place": "pc", "form": None, "sure": None, "focus": None, "subject": None,
                     "big": False, "turn": 0.0, "grab": None, "beat": [], "typing": False, "lyric": 0, **(self.mate_memory or {})}
         self.mate_listen()
         self.trail = []
@@ -50,7 +50,7 @@ class Companion:
     def mate_gone(self):
         """離開這個畫面（包括熄屏），由 stop_camera 呼叫。"""
         if self.duo:
-            self.mate_memory = {k: self.duo[k] for k in ("pick", "card", "tool", "place", "big")}
+            self.mate_memory = {k: self.duo[k] for k in ("pick", "card", "way", "tool", "place", "big")}
             self.duo = None
             self.mate.book.save()
 
@@ -94,7 +94,7 @@ class Companion:
                 self.mate_page()
             row = box(False, gap=36)
             row.add_css_class("toast")
-            row.append(label(f"{self.mate.timer.total // 60} 分鐘到了"))
+            row.append(label(mate.span_text(self.mate.timer.total) + "到了"))
             row.append(button("知道了", lambda: self.float_off("timer")))
             self.float_on("timer", row, 0)
         if self.duo:

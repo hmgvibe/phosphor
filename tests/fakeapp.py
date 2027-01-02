@@ -261,8 +261,8 @@ def companion(activity="idle", card="todo", tool="note", played=100, online=True
         mate, today = app.mate, datetime.date.today()
         mate.book.todos = [["回覆郵件", False], ["整理資料夾", False], ["備份檔案", True], ["繳交作業", False]]
         mate.book.days = [("旅行", today + datetime.timedelta(13)), ("農曆新年", today + datetime.timedelta(35)), ("朋友生日", today + datetime.timedelta(77))]
-        mate.book.note = "轉接頭放在背包前袋\n\n週一問報告格式"
-        mate.book.games["game"] = "主線：先去燈塔找守衛\n\n倉庫密碼 4 7 1 9\n\n配裝：冰抗護甲＋長弓"
+        mate.book.note = "轉接頭放在背包前袋\n週一問報告格式"
+        mate.book.games["game"] = "主線：先去燈塔找守衛\n倉庫密碼 4 7 1 9\n配裝：冰抗護甲＋長弓"
         app.duo.update(card=card, tool=tool, **more)
         if online:
             f.hear("up", name="MAIN-PC")
@@ -346,6 +346,8 @@ SCENES = {
     "鎖定": [page("lock_page")],
     "陪伴：時鐘": [companion()],
     "陪伴：時鐘，計時中": [companion(card="timer"), lambda f: f.app.mate.timer.toggle(f.clock - 400), page("mate_update")],
+    "陪伴：時鐘，正計時": [companion(card="timer"), click("正計時"), lambda f: f.app.mate.watch.toggle(f.clock - 754), page("mate_update")],
+    "陪伴：時鐘，自訂時長": [companion(card="timer"), click("自訂")],
     "陪伴：時鐘，倒數日": [companion(card="days")],
     "陪伴：新增倒數日": [companion(card="days"), click("新增倒數日")],
     "陪伴：時鐘，便箋": [companion(card="note")],

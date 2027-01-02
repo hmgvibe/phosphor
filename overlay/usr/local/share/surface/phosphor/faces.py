@@ -8,7 +8,7 @@ import time
 from gi.repository import Gdk, GLib, Gtk, Pango
 
 from . import core, draw, mate
-from .widgets import box, button, EDGE, label, set_ink_text, set_text
+from .widgets import box, button, EDGE, label, press, segments, set_ink_text, set_text
 
 SIDE_GAP, WIDE = 112, 896            # 左右邊距、右邊卡片的寬度
 TYPING = 826                         # 懸浮鍵盤在下方時占的高度
@@ -152,10 +152,10 @@ class Faces:
                 b = button("", lambda name=name: self.mate_pick(key, name), "tab", *(["on"] if on else []))
                 inner = box(False, gap=24, halign=Gtk.Align.CENTER)
                 wide = on or tall or len(items) == 3
-                clock = key == "card" and name == "timer" and not on and self.mate.timer.running
-                if clock:       # 看別張卡片時也知道還剩多久
+                clock = next((t for t in (self.mate.timer, self.mate.watch) if t.running), None) if key == "card" and name == "timer" and not on else None
+                if clock:       # 看別張卡片時也知道還剩多久；沒有倒計時才顯示正計時
                     left = label("", "left")
-                    duo["beat"].append(lambda left=left: left.set_label(mate.clock_text(self.mate.timer.seconds(time.monotonic()))))
+                    duo["beat"].append(lambda left=left, clock=clock: left.set_label(mate.clock_text(clock.seconds(time.monotonic()))))
                     inner.append(left)
                 else:
                     inner.append(glyph({"note": "note"}.get(name, name), 56))
@@ -240,37 +240,133 @@ class Faces:
         return w
 
     def mate_timer(self):
-        timer, w = self.mate.timer, box(gap=32)
-        clock = sized("", 256, line=0, thin=True)
-        bar, note = css(Gtk.ProgressBar(), "slim"), label("", "dim")
-        top = box(gap=56, vexpand=True, valign=Gtk.Align.CENTER)
-        for x in (clock, bar, note):
-            top.append(x)
-        choices, keys = box(False, gap=16, homogeneous=True), box(False, gap=24, homogeneous=True)
-        presets = {}
-        for n in (5, 15, 25, 45):
-            presets[n] = button(str(n), lambda n=n: (timer.set(n), beat()), "pill")
-            presets[n].set_tooltip_text(f"{n} 分鐘")
-            choices.append(presets[n])
+        """倒計時是圓環，正計時只有數字；兩個可以同時走。"""
+        duo, w, hold = self.duo, box(gap=32), box(gap=32, vexpand=True)
+        if duo["form"]:
+            return self.mate_length()
+        now, view = {}, {"down": self.mate_countdown, "up": self.mate_stopwatch}
+
+        def turn(i):
+            duo["way"] = ("down", "up")[i]
+            items, now["beat"] = view[duo["way"]]()
+            fill(hold, *items)
+            now["beat"]()
+        seg, _ = segments(["倒計時", "正計時"], int(duo["way"] == "up"), turn)
+        w.append(css(seg, "ways"))
+        seg.set_halign(Gtk.Align.CENTER)
+        w.append(hold)
+        turn(int(duo["way"] == "up"))
+        duo["beat"].append(lambda: now["beat"]())
+        return w
+
+    def mate_timer_keys(self, timer, beat):
+        keys = box(False, gap=24, homogeneous=True)
         go = button("", lambda: (timer.toggle(time.monotonic()), beat()), "pill", "main")
         again = button("重設", lambda: (timer.reset(), beat()), "pill", "raised")
         keys.append(go)
         keys.append(again)
+        return keys, go, again
+
+    def mate_countdown(self):
+        duo, timer, size = self.duo, self.mate.timer, 600 if self.tall else 504
+        ring = canvas(size, size, lambda cr, *_: draw.dial(cr, size, timer.seconds(time.monotonic()) / timer.total))
+        clock, note = sized("", 152, line=0, thin=True), label("", "dim")
+        middle = box(gap=28, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        middle.append(clock)
+        middle.append(note)
+        dial = Gtk.Overlay(child=ring, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, vexpand=True)
+        dial.add_overlay(middle)
+        choices, presets = box(False, gap=16, homogeneous=True), {}
+        for n in (5, 15, 25, 45):
+            presets[n * 60] = button(str(n), lambda n=n: (timer.set(n * 60), beat()), "pill", "short")
+            presets[n * 60].set_tooltip_text(f"{n} 分鐘")
+
+        def custom():
+            duo["form"] = {"time": [timer.total // 3600, timer.total // 60 % 60, timer.total % 60]}
+            duo["card-show"]()
+        other = button("自訂", custom, "pill", "short")
+        for b in (*presets.values(), other):
+            choices.append(b)
 
         def beat():
             left = timer.seconds(time.monotonic())
             used = left < timer.total
-            set_text(clock, mate.clock_text(left).rjust(5, "0"), 256, 0, True)
-            bar.set_fraction(left / timer.total)
-            note.set_label("時間到" if left == 0 else "計時中" if timer.running else "已暫停" if used else f"{timer.total // 60} 分鐘")
+            text = mate.clock_text(left).rjust(5, "0")
+            set_text(clock, text, 152 if len(text) < 6 else 112, 0, True)
+            ring.queue_draw()
+            note.set_label("時間到" if left == 0 else "計時中" if timer.running else "已暫停" if used else mate.span_text(timer.total))
             go.set_label("暫停" if timer.running else "再來一次" if left == 0 else "繼續" if used else "開始")
             again.set_visible(used or timer.running)
             for n, b in presets.items():
-                css(b, "on", timer.total == n * 60)
-        self.duo["beat"].append(beat)
-        for x in (top, choices, keys):
+                css(b, "on", timer.total == n)
+            css(other, "on", timer.total not in presets)
+        keys, go, again = self.mate_timer_keys(timer, lambda: beat())
+        return (dial, choices, keys), beat
+
+    def mate_stopwatch(self):
+        watch = self.mate.watch
+        clock = sized("", 256, line=0, thin=True, vexpand=True, valign=Gtk.Align.CENTER)
+
+        def beat():
+            past = watch.seconds(time.monotonic())
+            text = mate.clock_text(past).rjust(5, "0")
+            set_text(clock, text, 256 if len(text) < 6 else 184, 0, True)
+            go.set_label("暫停" if watch.running else "繼續" if past else "開始")
+            again.set_visible(bool(past) or watch.running)
+        keys, go, again = self.mate_timer_keys(watch, lambda: beat())
+        return (clock, keys), beat
+
+    def mate_length(self):
+        """自訂倒計時的長度，最長 23 小時 59 分 59 秒。"""
+        duo, timer, w = self.duo, self.mate.timer, box(gap=32, vexpand=True)
+        form, show, parts = duo["form"], duo["card-show"], []
+        units = (("時", 24), ("分", 60), ("秒", 60))
+        hint = label("", "dim", vexpand=True)
+        save = button("設定", lambda: (timer.set(total()), duo.update(form=None), show()), "pill", "main")
+
+        def total():
+            h, m, s = form["time"]
+            return h * 3600 + m * 60 + s
+
+        def ready():
+            for n, part in zip(form["time"], parts):
+                part.set_label(str(n))
+            hint.set_label(mate.span_text(total()) or "至少 1 秒")
+            save.set_sensitive(total() > 0)
+
+        def spin(i, by):
+            form["time"][i] = (form["time"][i] + by) % units[i][1]
+            ready()
+        wheels = box(False, gap=24, homogeneous=True)
+        for i, (unit, _) in enumerate(units):
+            wheel, part = self.mate_wheel(unit, lambda by, i=i: spin(i, by))
+            parts.append(part)
+            wheels.append(wheel)
+        keys = box(False, gap=24, homogeneous=True)
+        keys.append(button("取消", lambda: (duo.update(form=None), show()), "pill", "raised"))
+        keys.append(save)
+        for x in (sized("自訂時長", 64, margin_top=24), wheels, hint, keys):
             w.append(x)
+        ready()
         return w
+
+    def mate_wheel(self, unit, spin):
+        """一個數字，上下各一個箭頭，按住會連續跳。spin(加減多少)。回傳 (元件, 數字)。"""
+        wheel, line, part = css(box(gap=0), "wheel"), box(False, gap=8, halign=Gtk.Align.CENTER), sized("", 76)
+        line.append(part)
+        line.append(label(unit, "dim"))
+        arrows = []
+        for name, by, tip in (("up", 1, "加一"), ("down", -1, "減一")):
+            b = css(box(False), "arrow")
+            mark = glyph(name, 60, 2)
+            mark.set_hexpand(True)
+            b.append(mark)
+            b.set_tooltip_text(unit + tip)
+            press(b, lambda by=by: spin(by), repeat=True)
+            arrows.append(b)
+        for x in (arrows[0], line, arrows[1]):
+            wheel.append(x)
+        return wheel, part
 
     def mate_days(self):
         duo, book, w = self.duo, self.mate.book, box(gap=24, vexpand=True)
@@ -350,13 +446,7 @@ class Faces:
             form["day"] = datetime.date(year, month, day)
             ready()
         for unit in "年月日":
-            wheel, line = css(box(gap=0), "wheel"), box(False, gap=8, halign=Gtk.Align.CENTER)
-            parts[unit] = sized("", 76)
-            line.append(parts[unit])
-            line.append(label(unit, "dim"))
-            wheel.append(sign("up", 60, lambda u=unit: spin(u, 1), unit + "加一", "arrow", thick=2))
-            wheel.append(line)
-            wheel.append(sign("down", 60, lambda u=unit: spin(u, -1), unit + "減一", "arrow", thick=2))
+            wheel, parts[unit] = self.mate_wheel(unit, lambda by, u=unit: spin(u, by))
             wheels.append(wheel)
 
         def add():

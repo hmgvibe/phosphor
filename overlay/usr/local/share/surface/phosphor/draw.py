@@ -126,6 +126,18 @@ def ring(cr, r, width, color, alpha=1):
     cr.stroke()
 
 
+def dial(cr, size, part):
+    """倒計時的圓環：剩下的部分從最上面順時針畫。"""
+    thick, mid = 20, size / 2
+    cr.set_line_width(thick)
+    cr.set_line_cap(1)
+    for color, share in (("#2a323b", 1), ("#4d8df5", part)):
+        if share > 0:
+            cr.set_source_rgb(*rgb(color))
+            cr.arc(mid, mid, mid - thick / 2, -TAU / 4, -TAU / 4 + TAU * share)
+            cr.stroke()
+
+
 def disc(cr, part, tone):
     """唱片本身：溝槽、反光，和已經播過、染上封面顏色的部分。"""
     cr.set_source_rgb(*rgb("#090b0e"))
