@@ -24,6 +24,8 @@ class Home:
             self.lock_page()
             return
         self.stop_camera()
+        if self.mated or self.pairing_page:
+            self.mate_leave()
         self.up = self.home
         live = {"clock": label("", "clock", xalign=0), "date": label("", "date", xalign=0),
                 "message": label("", "state", wrap=True, xalign=0, max_width_chars=20, visible=False)}

@@ -307,10 +307,26 @@ Promise.all(Object.entries(SRC).map(([k,v])=>{I[k]=new Image;I[k].src='data:imag
 </script></html>'''
 
 
+def app_icon(size=256):
+    """連接助手在 Windows 上的圖示：深色圓角底，才能同時用在淺色和深色工作列。"""
+    unit = size / 104
+    c = Canvas((-4, -2, 100, 102), unit, BG)
+    c.da.rounded_rectangle((0, 0, c.a.size[0] - 1, c.a.size[1] - 1), 24 * c.k, fill=255)
+    c.drgb.ellipse([(v - o) * c.k for v, o in ((36, -4), (39.5, -2), (60, -4), (63.5, -2))], fill=SUN)
+    c.drgb.rectangle((0, round(54.5 * c.k), *c.a.size), fill=BG)
+    r = 5.5 * c.k      # 比 logo 粗一點，縮到 16 像素才看得清楚
+    for x, y in sample(FOOT)[0]:
+        x, y = (x + 4) * c.k, (y + 2) * c.k
+        c.drgb.ellipse((x - r, y - r, x + r, y + r), fill=INK)
+    return c.image()
+
+
 def art():
     logo().save(ART + "logo.png", "PNG", optimize=True)
     for name in ICONS:
         icon(name).save(f"{ART}{name}.png", "PNG", optimize=True)
+    app_icon().save(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../helper/phosphor.ico"),
+                    sizes=[(n, n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
 
 
 def main(preview=None):

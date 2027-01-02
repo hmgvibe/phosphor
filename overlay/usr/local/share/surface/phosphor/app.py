@@ -9,10 +9,13 @@ from gi.repository import GLib, Gdk, Gio, Gtk, Pango
 
 from . import core
 from .camera import Camera
+from .companion import Companion
+from .faces import Faces
 from .floats import Floats
 from .home import Home
 from .link import Link
 from .network import Network
+from .peer import Peer
 from .screen import Screen
 from .selfcheck import SelfCheck
 from .storage import Storage
@@ -22,7 +25,7 @@ from .vault import Vault
 STYLE = pathlib.Path(__file__).with_name("style.css")
 
 
-class App(Home, Network, System, Storage, Camera, SelfCheck, Link, Floats, Vault, Screen, Gtk.Application):
+class App(Home, Network, System, Storage, Camera, Companion, Faces, SelfCheck, Link, Floats, Vault, Screen, Gtk.Application):
     def __init__(self):
         super().__init__(application_id="tw.surface.display", flags=Gio.ApplicationFlags.FLAGS_NONE)
         self.live = None  # 主畫面上會更新的文字；不在主畫面時是 None
@@ -56,7 +59,12 @@ class App(Home, Network, System, Storage, Camera, SelfCheck, Link, Floats, Vault
         self.shapes = ()    # 目前的畫面在轉向時要調整的部分
         self.tilt, self.tilting = None, False    # 自動轉向：上一次感應到的方向、正在讀取
         self.trail = []     # 從主畫面走到目前頁面的路，用來決定換頁動畫的方向
-        self.floats = {}    # 浮在所有畫面上的提示：battery、brightness
+        self.floats = {}    # 浮在所有畫面上的提示：battery、brightness、mate、timer
+        # 陪伴模式：資料、是不是開著（熄屏時也算）、正在顯示的畫面、上次選的卡片
+        self.mate, self.mated, self.duo, self.mate_memory = None, False, None, None
+        self.cover_made, self.app_icons = {}, {}
+        self.pairing_page = None
+        self.peer = Peer(core.CONF, lambda kind, body: GLib.idle_add(lambda: (self.mate_heard(kind, body), False)[1]))
 
     def do_activate(self):
         css = Gtk.CssProvider()

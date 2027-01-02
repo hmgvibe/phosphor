@@ -49,6 +49,9 @@ jobs:
       - name: Browser test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: sudo timeout 900 bash tests/browser-test.sh out/surface-display.img boot-test
+      - name: Companion test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: sudo timeout 600 bash tests/mate-test.sh out/surface-display.img boot-test
       - name: Keep boot test results
         if: always()
         uses: actions/upload-artifact@v4

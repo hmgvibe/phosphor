@@ -155,7 +155,8 @@ class Camera:
             cam["pipeline"] = None
 
     def stop_camera(self):
-        """離開頁面時呼叫：停止鏡頭和自我檢查，也收起命名用的鍵盤。"""
+        """離開頁面時呼叫：停止鏡頭、自我檢查和陪伴模式的畫面，也收起懸浮鍵盤。"""
+        self.mate_gone()
         self.checking = None
         if self.keyboard:
             self.keyboard.terminate()

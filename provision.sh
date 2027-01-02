@@ -144,6 +144,9 @@ else
   rm -f /etc/ssh/sshd_config.d/10-surface.conf /etc/systemd/system/surface-ssh-keys.service
 fi
 
+# 字型：overlay 的設定是在字型裝好之後才放進去的，要重建快取才會生效
+fc-cache -f
+
 # 開機服務
 systemctl set-default multi-user.target
 systemctl enable NetworkManager.service nftables.service systemd-timesyncd.service \

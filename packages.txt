@@ -63,6 +63,7 @@ swaybg
 plymouth   # 開機動畫
 grim
 fonts-noto-cjk
+fonts-adobe-sourcesans3   # 陪伴模式的細體大字；英數字和 Noto Sans CJK 是同一個設計
 # 觸控介面
 python3-gi
 gir1.2-gtk-4.0

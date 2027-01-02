@@ -7,10 +7,12 @@ GTK 的版面規則換成對應的網頁寫法，和實際差在字型和零星�
 import base64
 import html
 import json
+import math
 import pathlib
 import re
 import sys
 import tempfile
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True
@@ -18,7 +20,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import fakeapp   # noqa: E402
 
 ALIGN = {"START": "flex-start", "END": "flex-end", "CENTER": "center", "FILL": "stretch"}
-TAGS = {"Button": "button", "ToggleButton": "button", "Entry": "entry", "ProgressBar": "progressbar"}
+TAGS = {"TextView": "textview", "Button": "button", "ToggleButton": "button", "Entry": "entry", "ProgressBar": "progressbar"}
 
 
 def expands(w, axis):
@@ -44,6 +46,119 @@ def picture(path):
     return "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode()
 
 
+class Pen:
+    """把 draw.py 的 cairo 畫法記成 SVG。"""
+
+    def __init__(self):
+        self.out, self.path, self.at, self.m, self.stack, self.ink = [], "", None, (1, 0, 0, 1, 0, 0), [], "currentColor"
+        self.alpha, self.width, self.cap, self.join, self.clips = 1, 2, 0, 0, 0
+        self.group = ""
+
+    def spot(self, x, y):
+        a, b, c, d, e, f = self.m
+        return f"{a * x + c * y + e:.1f} {b * x + d * y + f:.1f}"
+
+    def size(self):
+        a, b, c, d, _, _ = self.m
+        return math.sqrt(abs(a * d - b * c))
+
+    def times(self, n):
+        a, b, c, d, e, f = self.m
+        g, h, i, j, k, l = n
+        self.m = (a * g + c * h, b * g + d * h, a * i + c * j, b * i + d * j, a * k + c * l + e, b * k + d * l + f)
+
+    def translate(self, x, y):
+        self.times((1, 0, 0, 1, x, y))
+
+    def scale(self, x, y):
+        self.times((x, 0, 0, y, 0, 0))
+
+    def rotate(self, r):
+        self.times((math.cos(r), math.sin(r), -math.sin(r), math.cos(r), 0, 0))
+
+    def save(self):
+        self.stack.append((self.m, self.ink, self.alpha, self.width, self.cap, self.join, self.group))
+
+    def restore(self):
+        self.m, self.ink, self.alpha, self.width, self.cap, self.join, self.group = self.stack.pop()
+
+    def move_to(self, x, y):
+        self.path += "M" + self.spot(x, y)
+        self.at = (x, y)
+
+    def line_to(self, x, y):
+        self.path += "L" + self.spot(x, y)
+        self.at = (x, y)
+
+    def curve_to(self, a, b, c, d, x, y):
+        self.path += f"C{self.spot(a, b)} {self.spot(c, d)} {self.spot(x, y)}"
+        self.at = (x, y)
+
+    def turn(self, x, y, r, a, b, way):
+        sweep = (b - a) * way
+        while sweep < 0:
+            sweep += 2 * math.pi
+        start = (x + r * math.cos(a), y + r * math.sin(a))
+        (self.line_to if self.at else self.move_to)(*start)
+        for i in range(1, 5):     # 分成四段，整圈也畫得出來
+            t = a + way * sweep * i / 4
+            self.at = (x + r * math.cos(t), y + r * math.sin(t))
+            self.path += f"A{r * self.size():.1f} {r * self.size():.1f} 0 0 {int(way > 0)} {self.spot(*self.at)}"
+
+    def arc(self, x, y, r, a, b):
+        self.turn(x, y, r, a, b, 1)
+
+    def arc_negative(self, x, y, r, a, b):
+        self.turn(x, y, r, a, b, -1)
+
+    def rectangle(self, x, y, w, h):
+        self.move_to(x, y)
+        for p in ((x + w, y), (x + w, y + h), (x, y + h)):
+            self.line_to(*p)
+        self.close_path()
+
+    def close_path(self):
+        self.path += "Z"
+
+    def set_source_rgba(self, r, g, b, a):
+        self.ink, self.alpha = "currentColor" if r < 0 else "#" + "".join(f"{round(v * 255):02x}" for v in (r, g, b)), a
+
+    def set_source_rgb(self, r, g, b):
+        self.set_source_rgba(r, g, b, 1)
+
+    def set_line_width(self, w):
+        self.width = w
+
+    def set_line_cap(self, v):
+        self.cap = v
+
+    def set_line_join(self, v):
+        self.join = v
+
+    def put(self, attrs):
+        self.out.append(f'<path d="{self.path}" {attrs}{self.group}/>')
+        self.path, self.at = "", None
+
+    def fill(self):
+        self.put(f'fill="{self.ink}" fill-opacity="{self.alpha:.3g}"')
+
+    def stroke(self):
+        self.put(f'fill="none" stroke="{self.ink}" stroke-opacity="{self.alpha:.3g}" stroke-width="{self.width * self.size():.1f}"' +
+                 ' stroke-linecap="round"' * (self.cap == 1) + ' stroke-linejoin="round"' * (self.join == 1))
+
+    def clip(self):
+        name = f"c{zlib.crc32(self.path.encode())}"      # 同樣的形狀用同樣的名稱，重畫時才會一模一樣
+        self.out.append(f'<clipPath id="{name}"><path d="{self.path}"/></clipPath>')
+        self.group, self.path, self.at = f' clip-path="url(#{name})"', "", None
+
+
+def drawing(w):
+    a, b = w.k["size_request"]
+    pen = Pen()
+    w.k["draw_func"](w, pen, a, b)
+    return f'<svg viewBox="0 0 {a} {b}" width="{a}" height="{b}" style="display:block;overflow:visible">{"".join(pen.out)}</svg>'
+
+
 def inner(w, kind):
     """元件裡面的內容和自己的排列方式：(html, css)。"""
     k = w.k
@@ -64,7 +179,8 @@ def inner(w, kind):
         cut = "ellipsize" in k
         line = css(white_space="pre-wrap" if k.get("wrap") else "pre", overflow="hidden" if cut else None, text_overflow="ellipsis" if cut else None,
                    min_width=0 if cut else None, text_align="center" if k.get("justify") == "CENTER" else None,
-                   font_size=f"{k['px']}px" if "px" in k else None, line_height=k["line"] * 1.448 if "px" in k else None)
+                   font_size=f"{k['px']}px" if "px" in k else None, line_height=(k["line"] or .602) * 1.448 if "px" in k else None,
+                   font_weight=300 if k.get("thin") else None, letter_spacing="-.03em" if k.get("thin") else None, font_variant_numeric="tabular-nums" if k.get("thin") else None)
         chars = k.get("width_chars")
         return f'<span style="{line}"{" data-cut" if cut else ""}>{text}</span>', css(
             display="flex", align_items="center", justify_content="flex-start" if x == 0 else "flex-end" if x == 1 else "center",
@@ -74,12 +190,19 @@ def inner(w, kind):
             return f"<span>{html.escape(k.get('label', ''))}</span>", css(display="flex", align_items="center", justify_content="center", white_space="pre")
         return "".join(draw(c, "row", True) for c in kids), css(display="flex", align_items="stretch")
     if kind == "Overlay":
-        return "".join(draw(c, "stack") for c in kids), css(display="grid", position="relative")
+        return "".join(f'<div style="display:grid;grid-area:1/1;min-width:0;min-height:0;isolation:isolate;pointer-events:none">{draw(c, "stack")}</div>' for c in kids), css(
+            display="grid", position="relative")
     if kind == "Stack":
         return draw(kids[0], "stack"), css(display="grid")
     if kind == "ScrolledWindow":
         return "".join(draw(c, "scroll") for c in kids), css(display="flex", flex_direction="column", overflow_y="auto", overflow_x="hidden", min_height=0)
+    if kind == "DrawingArea":
+        return drawing(w), css(display="block")
+    if kind == "TextView":
+        return f"<text>{html.escape(k['buffer'].get_text())}</text>", css(display="block", white_space="pre-wrap")
     if kind == "Entry":
+        if not k.get("text") and k.get("placeholder_text"):
+            return f'<span style="opacity:.5">{html.escape(k["placeholder_text"])}</span>', css(display="flex", align_items="center")
         return f"<span>{html.escape(k.get('text', ''))}</span><i></i>", css(display="flex", align_items="center")
     if kind == "ProgressBar":
         return f'<trough><prog style="width:{100 * k.get("fraction", 0):.1f}%"></prog></trough>', css(display="flex", flex_direction="column", justify_content="center")
@@ -140,7 +263,8 @@ def style():
     colors = dict(re.findall(r"@define-color (\w+) ([^;]+);", text))
     text = re.sub(r"@define-color [^\n]*\n", "", text)
     text = re.sub(r"@(?!keyframes)(\w+)", lambda m: colors[m[1]], text)
-    text = text.replace(":checked", ".checked").replace(":disabled", ".disabled").replace("progressbar progress", "progressbar prog")
+    text = text.replace(":checked", ".checked").replace(":disabled", ".disabled")
+    text = re.sub(r" progress(?= [{,])", " prog", text)
     return re.sub(r"(^|[,\s])window\b", r"\1.window", text)
 
 

@@ -36,7 +36,7 @@ class Vault:
             place = "4" if self.kind == "terminal" else "3"
             self.background(lambda: core.run(["swaymsg", "-q", "workspace number " + place]), lambda _: None)
         self.trail = []
-        self.home()
+        (self.mate_page if self.mated else self.home)()
 
     def pad(self, note, accept, letters=False, length=(6, 12), done="確定"):
         """自己的數字鍵盤（復原金鑰用字母）。不用輸入框，懸浮鍵盤才不會跳出來。accept(文字, 回覆)，回覆(說明, 等待秒數) 會清掉輸入。"""

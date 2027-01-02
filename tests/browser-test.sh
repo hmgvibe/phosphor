@@ -68,36 +68,11 @@ sleep 8; echo START-PAGE
 until_ok back_key 30 no_window
 until_ok keyboard_ended 10 sh -c '! pgrep -u display -f surface-keyboard'
 tree | grep -o '"focused": true' | head -1
-# 假的觸控螢幕：從第二個序列埠讀座標。兩個數字是點一下，四個是從一處滑到另一處
-cat > /var/tmp/touch.py <<'PY'
-import fcntl, struct, time
-SYN, KEY, ABS = 0, 1, 3
-ui = open("/dev/uinput", "wb", buffering=0)
-for request, value in ((0x40045564, KEY), (0x40045564, ABS), (0x40045565, 0x14a), (0x4004556e, 1)):   # 種類、BTN_TOUCH、直接觸控
-    fcntl.ioctl(ui, request, value)
-for code, top, res in ((0, 2735, 10), (1, 1823, 10), (0x2f, 9, 0), (0x35, 2735, 10), (0x36, 1823, 10), (0x39, 65535, 0)):
-    fcntl.ioctl(ui, 0x40045567, code)
-    fcntl.ioctl(ui, 0x401c5504, struct.pack("HHiiiiii", code, 0, 0, 0, top, 0, 0, res))
-fcntl.ioctl(ui, 0x405c5503, struct.pack("HHHH80sI", 3, 1, 1, 1, b"Test touchscreen", 0))
-fcntl.ioctl(ui, 0x5501)
-def send(*events):
-    ui.write(b"".join(struct.pack("llHHi", 0, 0, *e) for e in (*events, (SYN, 0, 0))))
-track = 0
-print("ready", flush=True)
-for line in open("/dev/ttyS1"):
-    x, y, *end = map(int, line.split())
-    track += 1
-    send((ABS, 0x2f, 0), (ABS, 0x39, track), (ABS, 0x35, x), (ABS, 0x36, y), (KEY, 0x14a, 1), (ABS, 0, x), (ABS, 1, y))
-    time.sleep(.07)
-    for i in range(1, 31) if end else ():
-        px, py = x + (end[0] - x) * i // 30, y + (end[1] - y) * i // 30
-        send((ABS, 0x35, px), (ABS, 0x36, py), (ABS, 0, px), (ABS, 1, py))
-        time.sleep(.016)
-    send((ABS, 0x39, -1), (KEY, 0x14a, 0))
-PY
+# 假的觸控螢幕：從第二個序列埠讀座標
+echo @TOUCH@ | base64 -d > /var/tmp/touch.py
 # 設定把觸控綁在 Surface 的內建螢幕 eDP-1；虛擬機沒有這個螢幕，所以改綁虛擬機的螢幕。要綁定，轉向時觸控才會跟著轉
 as swaymsg -q "input type:touch map_to_output $(as swaymsg -r -t get_outputs | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["name"])')"
-stty -F /dev/ttyS1 raw -echo; python3 /var/tmp/touch.py > /var/tmp/touch.log 2>&1 &
+stty -F /dev/ttyS1 raw -echo; python3 /var/tmp/touch.py /dev/ttyS1 > /var/tmp/touch.log 2>&1 &
 sleep 3; cat /var/tmp/touch.log; as swaymsg -r -t get_inputs | grep -E '"(identifier|type)"' | paste - - | grep -i touch
 # 第二次：測試網頁
 as surface-browser open http://10.0.2.2:18090/t.html > /var/tmp/open.log 2>&1 &
@@ -204,6 +179,7 @@ dmesg | grep -iE 'out of memory|oom-kill' | tail -3
 echo BROWSER-END
 EOF
 
+sed -i "s|@TOUCH@|$(base64 -w0 "$HERE/touch.py")|" "$W/run.sh"
 b64=$(base64 -w0 "$W/run.sh")
 unit=$(printf '[Unit]\nAfter=multi-user.target\n[Service]\nType=oneshot\nTimeoutStartSec=infinity\nStandardOutput=file:/dev/ttyS0\nStandardError=file:/dev/ttyS0\nExecStart=/bin/sh -c "echo %s | base64 -d | bash"\n' "$b64" | base64 -w0)
 drop=$(printf '[Unit]\nWants=check.service\n' | base64 -w0)

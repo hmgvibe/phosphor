@@ -811,7 +811,7 @@ class Auto:
         self.misses = self.tries = self.next_try = 0
 
     def step(self, now, online, idle, mode, enabled, free):
-        """mode：None、stream、gui 或 browser。idle：沒有操作的秒數。free：畫面閒著，可以自動連線。
+        """mode：None、stream、gui、browser，或陪伴模式的 mate（連著主電腦）、apart（沒連上）。idle：沒有操作的秒數。free：畫面閒著，可以自動連線。
 
         回傳 connect、blank、wake、try 或 None。try 是熄屏時久久試一次，有畫面才亮屏，免得半夜一直亮。
         """
@@ -826,7 +826,7 @@ class Auto:
             self.since = now
         self.online, self.mode = online, mode
 
-        if mode == "stream":
+        if mode in ("stream", "mate"):   # mate：陪伴模式連著主電腦，和串流一樣一直亮著
             return None
         if self.blank and idle < 5:
             self.blank, self.hold, self.eager, self.tries = False, False, online and mode is None, 0

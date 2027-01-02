@@ -50,7 +50,7 @@ class Link:
             return
         idle = self.idle()
         free = not self.camera and idle >= (5 if self.live and not self.popup else 60)  # 在其他頁面或彈窗操作時不要打斷
-        action = self.auto.step(time.monotonic(), online, idle, self.mode(),
+        action = self.auto.step(time.monotonic(), online, idle, self.mode() or self.mate_mode(),
                                 core.read_line(core.AUTO_FILE) != "off", free)
         if action == "blank":
             self.darken()
@@ -62,7 +62,7 @@ class Link:
         elif action:
             self.background(lambda: core.run(["surface-brightness", "on"]), lambda _: None)
             if not self.live:
-                self.home()
+                (self.mate_page if self.mated else self.home)()
             if action == "connect":
                 self.session("stream", core.read_quality(), auto=True)
             else:
@@ -112,6 +112,7 @@ class Link:
 
     def tick(self):
         self.beat += 1
+        self.mate_second()
         if self.beat % 15 == 0:
             self.check_battery()
         if self.installing:

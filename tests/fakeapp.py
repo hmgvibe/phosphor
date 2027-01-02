@@ -1,5 +1,6 @@
 """用假的 GTK 和範例資料，執行真正的主畫面程式。SCENES 是每一頁怎麼打開；測試和 tools/preview-ui.py 共用。"""
 import json
+import math
 import os
 import pathlib
 import sys
@@ -39,6 +40,36 @@ DISK = json.dumps({"blockdevices": [{"name": "nvme0n1", "size": 119 * GB, "start
     part("nvme0n1p3", "phosphor-b", (1 << 20) + GB // 2 + 16 * GB, 16 * GB), part("nvme0n1p4", "phosphor-data", (1 << 20) + GB // 2 + 32 * GB, 86 * GB + GB // 2 - (2 << 20), "/srv/surface")]}]})
 
 
+class Helper:
+    """假的連接助手連線：記下送出去的要求。"""
+    fingerprint, pairing, paired = "a" * 64, None, True
+
+    def __init__(self):
+        self.sent, self.on = [], False
+
+    def start(self):
+        self.on = True
+
+    def stop(self):
+        self.on = False
+
+    def known(self):
+        return {"name": "MAIN-PC", "token": "x"} if self.paired else {}
+
+    def send(self, do, **more):
+        self.sent.append({"do": do, **more})
+        return True
+
+    def pair_begin(self):
+        self.pairing = {"until": 1e9, "busy": False, "answer": None}
+
+    def pair_answer(self, same):
+        self.sent.append({"answer": same})
+
+    def pair_cancel(self):
+        self.pairing = None
+
+
 class Fake:
     """一台裝好而且設定完的 Surface。files 是程式會讀的檔案內容，answers 是指令的輸出，可以在打開頁面之前改。"""
 
@@ -50,12 +81,14 @@ class Fake:
             del sys.modules[name]
         if str(SHARE) not in sys.path:
             sys.path.insert(0, str(SHARE))
-        from phosphor import core, home, widgets
+        from phosphor import companion, core, faces, home, widgets
         from phosphor.app import App
         self.gtk, self.core, self.tmp = fakegtk, core, tmp
         for name, value in list(vars(core).items()):     # 會寫入的檔案都改到暫存資料夾
             if name.endswith("_FILE") or name in ("BROWSER_STATUS", "BROWSER_LAST", "DISK_PASSWORD", "UPDATE_SEEN", "CAMERA_LIVE"):
                 setattr(core, name, os.path.join(tmp, name))
+        core.CONF = tmp                  # 陪伴模式的存檔
+        companion.mate.LYRICS_FILE = os.path.join(tmp, "lyrics")
         at = time.strftime("%Y-%m-%d %H:%M", time.localtime(1798790400))
         self.files = {
             core.HOST_FILE: "MAIN-PC.local", core.QUALITY_FILE: "full444", core.INSTALLED: "1", "/etc/phosphor-version": "134", core.VAULT_MARK: "1",
@@ -102,19 +135,37 @@ class Fake:
         core.time = type(sys)("time")
         core.time.__dict__.update(vars(time))
 
-        def ink(w, text, px, line=1):
+        def plain(w, text, px, line=1, thin=False):
             w.set_label(text)
-            w.k.update(px=px, line=line, margin_start=max(0, widgets.EDGE - round(px * .05)))
-        home.set_ink_text = ink
+            w.k.update(px=px, line=line, thin=thin)
+
+        def ink(w, text, px, *more):
+            plain(w, text, px, *more)
+            w.k["margin_start"] = max(0, widgets.EDGE - round(px * .05))
+        home.set_ink_text = faces.set_ink_text = ink
+        companion.set_text = faces.set_text = plain
+        companion.picture = faces.picture = lambda data: None
+        self.clock = 50000.0          # 陪伴模式用的時鐘不會自己走，兩次畫出來才會一樣
+        companion.time = faces.time = type(sys)("time")
+        companion.time.__dict__.update(vars(time), monotonic=lambda: self.clock, time=lambda: 1798861680.0)
+        faces.subprocess = type(sys)("subprocess")
+        faces.subprocess.Popen = lambda args: self.ran.append(args) or type("P", (), {"terminate": lambda s: None, "wait": lambda s: 0})()
         fake = self
 
         class Screen(App):
             def background(self, work, done):
                 fake.queue.append((work, done))
+
+            def float_on(self, name, content, *_, **k):
+                self.floats[name] = content
+
+            def float_off(self, name):
+                self.floats.pop(name, None)
         self.app = Screen()
         self.app.motion, self.app.tall = False, tall
         self.win = self.app.win = sys.modules["gi.repository"].Gtk.ApplicationWindow()
         self.win.top = True
+        self.helper = self.app.peer = Helper()
         self.app.auto.since, self.app.auto.online, self.app.wifi_now = 0, True, "Home-5G　5 GHz　82%"
 
     def run(self, args, **k):
@@ -133,6 +184,10 @@ class Fake:
             step(self)
             self.flush()
         return self.win.get_child()
+
+
+    def hear(self, t, /, **body):
+        self.app.mate_heard(t, {"t": t, **body})
 
 
 def page(name, *a):
@@ -187,6 +242,65 @@ def without_data(disk):
     return json.dumps(d)
 
 
+def shake(m, half):
+    """範例遊戲每半秒最久的一張畫面，平常約 7 毫秒。每 19 分鐘有一段比較卡。"""
+    rnd = lambda n: (math.sin(n * 127.1 + 31.7) * 43758.5453) % 1
+    jolts = [(6 + rnd(m * 7 + i) * 48, rnd(m * 13 + i)) for i in range((1 + int(rnd(m + .5) * 3) if rnd(m) > .45 else 0) + (3 if m % 19 > 14 else 0))]
+    return 7.5 + rnd(m * 61 + half) * 3 + sum(110 * size * max(0, 1 - abs(half / 2 - at) / .7) for at, size in jolts)
+
+
+STATS = {"cpu": 54, "clock": 4.2, "ram": [14, 32], "gpu": 97, "heat": 86, "vram": [7.2, 8]}
+
+
+def companion(activity="idle", card="todo", tool="note", played=100, online=True, **more):
+    """打開陪伴模式，並送來範例資料。"""
+    def go(f):
+        import datetime
+        app, now = f.app, f.clock
+        app.mate_page()
+        mate, today = app.mate, datetime.date.today()
+        mate.book.todos = [["回覆郵件", False], ["整理資料夾", False], ["備份檔案", True], ["繳交作業", False]]
+        mate.book.days = [("旅行", today + datetime.timedelta(13)), ("農曆新年", today + datetime.timedelta(35)), ("朋友生日", today + datetime.timedelta(77))]
+        mate.book.note = "轉接頭放在背包前袋\n\n週一問報告格式"
+        mate.book.games["game"] = "主線：先去燈塔找守衛\n\n倉庫密碼 4 7 1 9\n\n配裝：冰抗護甲＋長弓"
+        app.duo.update(card=card, tool=tool, **more)
+        if online:
+            f.hear("up", name="MAIN-PC")
+            f.hear("audio", volume=60, muted=False)
+            f.hear("apps", list=[{"id": str(i), "name": n, "icon": None} for i, n in enumerate(("瀏覽器", "檔案總管", "音樂", "遊戲平台", "終端機", "專案資料夾", "截圖"))])
+        if activity in ("game", "over"):
+            start = now - played * 60 - 38
+            f.clock = start
+            f.hear("game", name="範例遊戲", id="game", played=0, fps="ok")
+            for s in range(played * 60 + 38):
+                f.clock = start + s + .5
+                m, at = divmod(s, 60)
+                gaps = [shake(m, at * 2), shake(m, at * 2 + 1)]
+                warm = round(76 + 8 * math.sin(m / 7.5) + 4 * math.sin(m / 3.1))
+                mate.hear("stats", {**STATS, "heat": warm, "fps": round(min(144, 1000 / (6.9 + sum(gaps) / 40))), "gaps": gaps}, f.clock)
+            f.clock = now
+            if activity == "over":
+                f.hear("game", name=None)
+            else:
+                mate.hear("stats", {**STATS, "fps": 131, "gaps": [9, 8]}, now)
+        if activity in ("music", "video"):
+            f.hear("media", title="歌曲名稱" if activity == "music" else "範例影片標題，比較長的時候會自動換行", artist="演出者" if activity == "music" else "影片網站", album="",
+                   kind=activity, playing=True, length=242 if activity == "music" else 1450, at=99 if activity == "music" else 512, seek=True, previous=True, next=True, cover=None,
+                   tone="#e3a23c" if activity == "music" else "#1f5261")
+        app.mate_build()
+    return go
+
+
+LYRICS = [(0, "♪"), (12, "窗外的燈一盞一盞亮了"), (20, "把今天的事放在桌角"), (28, "你說晚風會繞遠路回來"), (36, "我就把門留著"), (46, "慢慢走　不用趕"), (54, "街燈會陪你轉彎"), (62, "慢慢說　我都在"),
+          (70, "等水燒開"), (80, "♪"), (88, "舊唱片轉到第三首歌"), (96, "影子也跟著打拍子"), (104, "沒寫完的信摺成小船"), (112, "放進今晚的雨"), (122, "慢慢走　不用趕")]
+
+
+def sing(f):
+    """已經查到歌詞（示範用，自己寫的）。"""
+    f.app.mate.words, f.app.mate.words_for = LYRICS, ("歌曲名稱", "演出者", 242)
+    f.app.mate_show()
+
+
 STICK = [("資料碟", "/srv/surface/files"), ("這台 Surface 的下載", "/home/display/Downloads"), ("隨身碟 PHOTOS", "/run/media/surface/PHOTOS")]
 folder = page("folder_page", "資料碟", "/srv/surface/files", "/srv/surface/files")
 SCENES = {
@@ -228,4 +342,26 @@ SCENES = {
     "輸入新的 PIN": [page("choose_pin", "設定 PIN", lambda *_: None, lambda: None)],
     "輸入復原金鑰": [page("recover_page")],
     "鎖定": [page("lock_page")],
+    "陪伴：時鐘": [companion()],
+    "陪伴：時鐘，計時中": [companion(card="timer"), lambda f: f.app.mate.timer.toggle(f.clock - 400), page("mate_update")],
+    "陪伴：時鐘，倒數日": [companion(card="days")],
+    "陪伴：新增倒數日": [companion(card="days"), click("新增倒數日")],
+    "陪伴：時鐘，便箋": [companion(card="note")],
+    "陪伴：主電腦沒開": [companion(online=False)],
+    "陪伴：遊戲": [companion("game")],
+    "陪伴：遊戲，剛開始": [companion("game", played=2)],
+    "陪伴：遊戲，控制": [companion("game", tool="control")],
+    "陪伴：遊戲，時間": [companion("game", tool="time"), click("30 分")],
+    "陪伴：賽後報告": [companion("over")],
+    "陪伴：沒有玩過": [companion(pick="game"), lambda f: f.hear("stats", **STATS)],
+    "陪伴：音樂": [companion("music"), sing],
+    "陪伴：音樂，放大歌詞": [companion("music", big=True), sing],
+    "陪伴：音樂，沒開歌詞": [companion("music")],
+    "陪伴：影片": [companion("video")],
+    "陪伴：沒有在播放": [companion(pick="media")],
+    "陪伴：啟動台": [companion(), page("mate_open")],
+    "陪伴：啟動台，Surface": [companion(), page("mate_open"), click("Surface")],
+    "配對助手": [page("host_page"), page("mate_pair")],
+    "配對助手：比對": [page("host_page"), page("mate_pair"), lambda f: f.hear("code", code="483921", name="MAIN-PC")],
+    "配對助手：完成": [page("host_page"), page("mate_pair"), lambda f: f.hear("paired", name="MAIN-PC")],
 }

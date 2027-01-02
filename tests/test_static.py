@@ -1188,7 +1188,7 @@ class Manager(unittest.TestCase):
 class Files(unittest.TestCase):
     def test_lf(self):
         for p in ROOT.rglob("*"):
-            if p.is_file() and p.suffix != ".png" and not {".git", "out", "__pycache__"} & set(p.parts):
+            if p.is_file() and p.suffix not in (".png", ".ico") and not {".git", "out", "__pycache__", "bin", "obj"} & set(p.parts):
                 self.assertNotIn(b"\r\n", p.read_bytes(), p)
 
     def test_syntax(self):
@@ -1217,15 +1217,19 @@ class Modules(unittest.TestCase):
         """頁面分在不同檔案，用到的 core 名稱、元件和方法都要真的存在。"""
         import ast
         core, trees = load_ui(), {p.stem: ast.parse(p.read_text(encoding="utf-8")) for p in UI.glob("*.py")}
+        plain = {name: {t.id for n in trees[name].body if isinstance(n, ast.Assign) for g in n.targets for t in ast.walk(g) if isinstance(t, ast.Name)}
+                 | {n.name for n in trees[name].body if isinstance(n, (ast.FunctionDef, ast.ClassDef))} for name in ("mate", "draw")}
         widgets = {n.name for n in trees["widgets"].body if isinstance(n, (ast.FunctionDef, ast.ClassDef))} | {"ART", "EDGE", "PAGE", "SIDE", "Layer"}
         methods, used = [], set()
         for name, tree in trees.items():
             for n in ast.walk(tree):
                 if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "core":
                     self.assertTrue(hasattr(core, n.attr), f"{name}: core.{n.attr}")
+                if name in ("companion", "faces") and isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in plain:
+                    self.assertIn(n.attr, plain[n.value.id], f"{name}: {n.value.id}.{n.attr}")
                 if isinstance(n, ast.ImportFrom) and n.module == "widgets":
                     self.assertLessEqual({a.name for a in n.names}, widgets, name)
-            if name not in ("core", "widgets"):
+            if name not in ("core", "widgets", "mate", "draw", "peer"):      # 這些不是 App 的一部分
                 methods += [f.name for c in tree.body if isinstance(c, ast.ClassDef) for f in c.body if isinstance(f, ast.FunctionDef)]
                 used |= {n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                          and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"}
@@ -1303,8 +1307,8 @@ class Flicker(unittest.TestCase):
             self.assertEqual((started, colors[-1]), (["play", "stop", "play"], 1.3))
 
 
-class Layout(unittest.TestCase):
-    """用假的 GTK 走過每一頁，橫放和直放都要打得開，而且照同一套版面規則。"""
+class _Pages:
+    """用假的 GTK 打開頁面。"""
 
     @classmethod
     def setUpClass(cls):
@@ -1325,6 +1329,10 @@ class Layout(unittest.TestCase):
 
     def fake(self, tall=False):
         return self.preview.fakeapp.Fake(tempfile.mkdtemp(dir=self.tmp.name), tall)
+
+
+class Layout(_Pages, unittest.TestCase):
+    """走過每一頁，橫放和直放都要打得開，而且照同一套版面規則。"""
 
     def test_pages(self):
         for name in self.scenes:
@@ -1350,7 +1358,7 @@ class Layout(unittest.TestCase):
                         w = w.parent
                 fake.app.set_tall(True)       # 開著的時候轉向，要和直放時才打開一樣
                 fresh = self.fake(True)
-                clean = lambda text: re.sub(r"\d\d:\d\d", "", text)
+                clean = lambda text: re.sub(r"\d\d:\d\d| rising", "", text)       # 時間，以及只有剛打開時才有的動畫
                 self.assertEqual(clean(self.preview.draw(fake.win.get_child())), clean(self.preview.draw(fresh.open(name))))
                 fake.app.set_tall(False)
                 self.assertEqual(clean(self.preview.draw(fake.win.get_child())), clean(across))
@@ -1582,6 +1590,363 @@ class BrowserPage(unittest.TestCase):
         self.assertTrue(toggle.get_active())
         toggle.set_active(False)
         self.assertEqual(self.core.read_line(self.core.COOL_FILE), "off")
+
+
+class Together(_Pages, unittest.TestCase):
+    """陪伴模式：資料、畫面切換、送給主電腦的要求，以及熄屏和鎖定之後的行為。"""
+
+    def start(self, *a, **k):
+        fake = self.fake()
+        self.sent = fake.helper.sent
+        self.preview.fakeapp.companion(*a, **k)(fake)
+        self.sent.clear()
+        return fake, fake.app, fake.app.duo
+
+    def shows(self, fake, *texts):
+        self.assertLessEqual(set(texts), set(fake.win.texts()))
+
+    def test_run(self):
+        """一場遊戲：卡頓變成山、溫度和最卡的一刻，結束後存成報告，重新打開也讀得到。"""
+        _, app, _ = self.start()
+        mate = sys.modules["phosphor.mate"]
+        run = mate.Run("範例", "game", 0, "ok", 1000)
+        for s in range(200):
+            bad = s == 130
+            run.add({"gpu": 90, "heat": 88 if s >= 120 else 70, "fps": 40 if bad else 140, "gaps": [7.2, 90 if bad else 7.4]}, 1000.5 + s)
+        self.assertEqual((run.worst, run.peak), ((40, 2, 10), (88, 2, 0)))
+        self.assertEqual((len(run.rows), run.heats), (4, [70, 70, 88, 88]))
+        self.assertGreater(run.rows[2][21], .6)
+        self.assertLess(max(run.rows[0]), .07)
+        made = run.report(1200)
+        self.assertEqual((made["minutes"], made["first"], made["fps"]), (3, 0, 140))
+        self.assertAlmostEqual(mate.unpack(made["rows"][2])[21], run.rows[2][21], delta=.02)
+        book = mate.Notebook(os.path.join(self.tmp.name, "book.json"))
+        book.report, book.games = made, {"game": "密碼 1", "empty": " "}
+        book.save()
+        again = mate.Notebook(book.path)
+        self.assertEqual((again.report["worst"], again.games), ([40, 2, 10], {"game": "密碼 1"}))
+        self.assertIsNone(mate.Run("x", "x", 0, "ok", 0).report(30))       # 剛開就關掉，不算一場
+        rows, heats, step = mate.squeeze([[0, i] for i in range(250)], list(range(250)), 110)
+        self.assertEqual((len(rows), step, heats[0], rows[-1][1]), (84, 3, 2, 249))
+        quiet = mate.Run("x", "x", 0, "denied", 0)                          # 讀不到 FPS 時畫顯示卡用量
+        quiet.add({"gpu": 50}, 3.5)
+        self.assertEqual(quiet.rows[0][6:8], [.4, .4])
+
+    def test_book(self):
+        """壞掉的存檔不能讓畫面打不開；過了的倒數日不顯示。"""
+        mate = (self.start(), sys.modules["phosphor.mate"])[1]
+        path = pathlib.Path(self.tmp.name, "bad.json")
+        for text in ("{", "[]", '{"todos": [1, ["a"], ["b", 1]], "days": [["x", "不是日期"]], "report": 3}'):
+            path.write_text(text, encoding="utf-8")
+            book = mate.Notebook(str(path))
+        self.assertEqual((book.todos, book.days, book.report), ([["b", True]], [], None))
+        import datetime
+        day = datetime.date(2027, 1, 2)
+        for name, after in (("舊的", -1), ("今天", 0), ("以後", 30), ("明天", 1)):
+            book.add_day(name, day + datetime.timedelta(after), day)
+        self.assertEqual([(n, left) for n, _, left in book.coming(day)], [("今天", 0), ("明天", 1), ("以後", 30)])
+
+    def test_timer(self):
+        """看別的頁面或螢幕黑著時也會走完，提醒一次。"""
+        fake, app, _ = self.start(card="timer")
+        fake.win.click("5")
+        fake.win.click("開始")
+        fake.clock += 100
+        app.mate_second()
+        self.shows(fake, "03:20", "計時中", "暫停")
+        fake.win.click("暫停")
+        fake.clock += 1000
+        app.mate_second()
+        self.shows(fake, "03:20", "已暫停")
+        fake.win.click("繼續")
+        app.home()
+        fake.clock += 199
+        app.mate_second()
+        self.assertNotIn("timer", app.floats)
+        fake.clock += 1
+        app.mate_second()
+        self.assertIn("timer", app.floats)
+        app.float_off("timer")
+        app.mate_second()
+        self.assertNotIn("timer", app.floats)
+
+    def test_lyrics(self):
+        mate = (self.start(), sys.modules["phosphor.mate"])[1]
+        lines = mate.parse_lyrics("[ar:某人]\n[00:12.50]第一句\n[00:20][01:20.1]副歌\n[00:15]\n[00:16]\n沒有時間的")
+        self.assertEqual(lines, [(12.5, "第一句"), (15, "♪"), (20, "副歌"), (80.1, "副歌")])
+        self.assertEqual([mate.line_at(lines, t) for t in (0, 12.4, 19, 20, 500)], [0, 0, 1, 2, 3])
+        asked = []
+
+        def fetch(what, **q):
+            asked.append((what, q))
+            return [{"duration": 300, "syncedLyrics": "[00:01]現場版"}, {"duration": 241, "syncedLyrics": "[00:01]對的"}, {"duration": 242, "syncedLyrics": None}, 5]
+        self.assertEqual(mate.find_lyrics("歌", "人", 242, fetch), [(1, "對的")])
+        self.assertEqual(asked, [("search", {"track_name": "歌", "artist_name": "人"})])
+        self.assertEqual(mate.find_lyrics("歌", "人", 100, fetch), [])
+        for wrong in (OSError, ValueError):
+            self.assertEqual(mate.find_lyrics("歌", "人", 242, unittest.mock.Mock(side_effect=wrong)), [])
+        self.assertEqual(mate.find_lyrics("歌", "人", 242, lambda *a, **k: {"error": 1}), [])
+
+    def test_climb(self):
+        """遊戲頁的數字跟著線往上推：不會疊到山、不會超出上緣，也不會忽大忽小。"""
+        draw = (self.start(), sys.modules["phosphor.draw"])[1]
+        for tall, most, stage in ((False, 20, 1280), (True, 16, 2192)):
+            spots = [draw.climb(n, tall) for n in range(1, most + 1)]
+            for top, size, bottom in spots:
+                self.assertLessEqual(bottom + 218 + size * .872, stage + 1)
+                self.assertGreaterEqual(bottom, stage - top + draw.PEAK + 8)
+            self.assertEqual([s[1] for s in spots], sorted((s[1] for s in spots), reverse=True))
+            self.assertEqual([s[2] for s in spots], sorted(s[2] for s in spots))
+
+    def test_faces(self):
+        """「自動」跟著主電腦：遊戲優先，結束後是報告，再來是媒體，都沒有就是時鐘；自己選的不會被換掉。"""
+        fake, app, duo = self.start("music")
+        self.assertEqual(duo["face"], "music")
+        fake.hear("game", name="範例遊戲", id="game", played=70, fps="denied")
+        self.assertEqual(duo["face"], "game")
+        self.shows(fake, "範例遊戲　已經玩了 1 分", "%　顯示卡")
+        fake.hear("stats", **self.preview.fakeapp.STATS)
+        fake.hear("game", name=None)
+        self.assertEqual(duo["face"], "report")
+        app.mate_done_report()
+        self.assertEqual(duo["face"], "music")
+        media = {**app.mate.media, "playing": False}
+        fake.hear("media", **media)
+        fake.clock += 59
+        app.mate_second()
+        self.assertEqual(duo["face"], "music")
+        fake.clock += 1
+        app.mate_second()
+        self.assertEqual(duo["face"], "clock")
+        fake.win.click("遊戲")
+        self.assertEqual(duo["face"], "report")           # 沒有在玩就看上一場
+        fake.hear("media", **{**media, "playing": True})
+        self.assertEqual(duo["face"], "report")
+        fake.win.click("自動")
+        self.assertEqual(duo["face"], "music")
+        fake.hear("down")
+        self.assertEqual(duo["face"], "clock")
+        self.shows(fake, "主電腦沒有連上")
+
+    def test_swipe(self):
+        fake, app, duo = self.start("game")
+        app.mate_swipe(-200, 0, "sheet")
+        self.assertEqual((duo["face"], duo["tool"]), ("game", "control"))
+        app.mate_swipe(200, 0, "sheet")
+        app.mate_swipe(200, 0, "sheet")
+        self.assertEqual(duo["tool"], "time")
+        app.mate_swipe(-200, 0)
+        self.assertEqual((duo["face"], duo["pick"]), ("quiet", "media"))
+        app.mate_swipe(-200, 0)
+        self.assertEqual((duo["face"], duo["pick"]), ("clock", "clock"))
+        self.assertTrue(duo["faces"][1].get_active())
+        app.mate_swipe(0, -200)
+        self.assertTrue(duo["open"])
+        app.mate_swipe(-200, 0)                             # 啟動台開著時不換頁
+        self.assertEqual(duo["pick"], "clock")
+        app.mate_swipe(0, 200)
+        self.assertFalse(duo["open"])
+
+    def test_control(self):
+        fake, app, duo = self.start("game", tool="control")
+        fake.win.click("麥克風開著")
+        self.shows(fake, "已靜音")
+        fake.win.click("+")
+        fake.win.click("截圖")
+        self.shows(fake, "65", "正在截圖…")
+        self.assertEqual(self.sent, [{"do": "mute", "to": 1}, {"do": "volume", "to": 65}, {"do": "shot"}])
+        fake.hear("done", do="shot", ok=True)
+        self.shows(fake, "已截圖")
+        fake.hear("audio", volume=3, muted=None)
+        self.shows(fake, "沒有麥克風", "3")
+        fake.win.click("−")
+        self.assertEqual(self.sent[-1], {"do": "volume", "to": 0})
+        app.mate_pick("tool", "time")
+        fake.win.click("15 分")
+        fake.clock += 14 * 60
+        app.mate_second()
+        self.shows(fake, "還可以玩", "1 分")
+        fake.clock += 60
+        app.mate_second()
+        self.shows(fake, "說好的時間到了")
+
+    def test_media(self):
+        """轉唱片一圈是 30 秒，點一下暫停；影片的長條拖到哪裡就跳到哪裡。"""
+        fake, app, duo = self.start("music")
+        begin, move, end = duo["disc"]
+        draw = sys.modules["phosphor.draw"]
+        x, y = draw.CENTER
+        begin(None, x + 300, y)
+        for dx, dy in ((-300, 300), (-600, 0), (-300, -300), (0, 0)):       # 順時針一圈
+            move(None, dx, dy)
+        self.shows(fake, "2:09")
+        end()
+        self.assertEqual(self.sent, [{"do": "seek", "to": 129}])
+        begin(None, x + 300, y)
+        end()
+        self.assertEqual(self.sent[-1], {"do": "play"})
+        self.assertFalse(app.mate.media["playing"])
+        fake, app, duo = self.start("video")
+        begin, move, end = duo["disc"]
+        begin(None, 1256, 50)
+        self.shows(fake, "12:05")
+        move(None, 5000, 0)
+        end()
+        self.assertEqual(self.sent, [{"do": "seek", "to": 1450}])
+        fake.hear("done", do="seek", ok=False)
+        self.assertIn("mate", app.floats)
+
+    def test_words_off_by_default(self):
+        """沒有打開就不能把歌名送出去；打開後換歌才查，查到時已經換歌就不顯示。"""
+        fake, app, duo = self.start("music")
+        mate, asked = sys.modules["phosphor.mate"], []
+        mate.find_lyrics = lambda *a: asked.append(a) or [(0, "第一句"), (200, "最後")]
+        fake.flush()
+        self.assertEqual((asked, fake.queue), ([], []))
+        fake.win.click("顯示歌詞")
+        fake.flush()
+        self.assertEqual(asked, [("歌曲名稱", "演出者", 242)])
+        self.shows(fake, "第一句")
+        song = {**app.mate.media, "title": "下一首"}
+        fake.hear("media", **song)
+        self.assertNotIn("第一句", fake.win.texts())
+        fake.hear("media", **{**song, "title": "再下一首"})
+        late = fake.queue.pop(0)
+        late[1](late[0]())
+        self.assertEqual(app.mate.words, [])
+        fake.flush()
+        self.shows(fake, "第一句")
+        fake.hear("media", **{**song, "title": "影片", "kind": "video"})
+        self.assertEqual(len(asked), 3)
+
+    def test_launcher(self):
+        fake, app, duo = self.start()
+        app.mate_open()
+        fake.win.click("音樂")
+        self.assertEqual(self.sent, [{"do": "run", "id": "2"}])
+        self.shows(fake, "正在打開…")
+        fake.win.click("新增")
+        self.assertEqual(self.sent[-1], {"do": "edit"})
+        fake.win.click("Surface")
+        self.shows(fake, "延伸螢幕", "瀏覽器", "檔案", "終端機")
+        fake.hear("down")                       # 主電腦離線就只剩 Surface 自己的
+        self.shows(fake, "延伸螢幕")
+        fake.win.click("檔案")
+        fake.flush()
+        self.assertEqual((app.mated, fake.helper.on, app.duo), (False, False, None))
+
+    def test_typing(self):
+        """碰到輸入欄位才叫出鍵盤，內容往上縮；寫完就收起來並存檔。寫字的時候畫面不能被換掉。"""
+        fake, app, duo = self.start(card="note")
+        pad = next(w for w in fake.win.walk() if type(w).__name__ == "TextView")
+        focus = pad.controllers[-1]
+        self.assertNotIn(["surface-keyboard"], fake.ran)
+        focus.emit("enter")
+        self.assertIn(["surface-keyboard"], fake.ran)
+        self.assertFalse(duo["foot"].k["visible"])
+        pad.k["buffer"].set_text("新的便箋")
+        fake.hear("game", name="範例遊戲", id="game", played=0, fps="ok")
+        self.assertEqual(duo["face"], "clock")
+        focus.emit("leave")
+        self.assertTrue(duo["foot"].k["visible"])
+        self.assertIn("新的便箋", pathlib.Path(app.mate.book.path).read_text(encoding="utf-8"))
+        app.mate_second()
+        self.assertEqual(duo["face"], "game")
+
+    def test_days(self):
+        fake, app, _ = self.start(card="days")
+        fake.win.click("新增倒數日")
+        save = next(w for w in fake.win.walk() if w.get_label() == "加入" and "main" in w.css)
+        self.assertFalse(save.k["sensitive"])            # 還沒有名稱
+        entry = next(w for w in fake.win.walk() if type(w).__name__ == "Entry")
+        entry.set_text("考試")
+        self.assertTrue(save.k["sensitive"])
+        fake.win.click("加入")
+        self.shows(fake, "考試", "1")
+        next(w for w in fake.win.walk() if w.k.get("tooltip_text") == "刪除").emit("clicked")
+        fake.win.click("確定刪除")
+        self.assertNotIn("考試", fake.win.texts())
+        self.shows(fake, "旅行", "13")
+
+    def test_leave_and_blank(self):
+        """連著主電腦就一直亮著；沒連上才會熄屏，亮起來或主電腦開機時回到陪伴模式。自己按電源鍵則回主畫面。"""
+        fake, app, _ = self.start(card="days")
+        core, now = fake.core, [0]
+        app.lock = lambda: None                  # 熄屏後不用再輸入 PIN
+        core.time.monotonic = lambda: now[0]
+        link = sys.modules["phosphor.link"]
+        link.time = core.time
+        app.idle = lambda: now[0]
+        lit = lambda: [r[1] for r in fake.ran if r[0] == "surface-brightness"]
+
+        def wait(seconds, online):
+            for _ in range(int(seconds / 5)):
+                now[0] += 5
+                app.decide(online)
+                fake.flush()
+        wait(3600, True)
+        self.assertEqual((lit(), app.auto.blank), ([], False))
+        fake.hear("down")
+        wait(590, True)                          # Apollo 還在線也不能自動跳去串流
+        self.assertEqual((lit(), app.busy), ([], 0))
+        wait(20, True)
+        self.assertEqual((lit(), app.auto.blank, app.duo, app.mated), (["off"], True, None, True))
+        fake.hear("up", name="MAIN-PC")
+        fake.flush()
+        self.assertEqual((lit(), app.auto.blank, app.duo["card"]), (["off", "on"], False, "days"))
+        fake.hear("down")
+        wait(620, False)
+        app.idle = lambda: 0
+        app.decide(False)
+        fake.flush()
+        self.assertEqual((lit()[-1], app.duo["card"]), ("on", "days"))
+        app.power_key()
+        self.assertTrue(app.live)
+        self.assertEqual((app.mated, fake.helper.on), (False, False))
+        fake.hear("game", name="範例遊戲", id="game", played=0, fps="ok")      # 還在路上的資料
+        self.assertIsNone(app.mate.run)
+
+    def test_lock(self):
+        """熄屏後要輸入 PIN 的話，解鎖後回到陪伴模式，解鎖前看不到內容。"""
+        fake, app, _ = self.start()
+        app.needs_pin = lambda: True
+        app.mate_page()
+        self.assertEqual((app.duo, app.mated, app.trail[-1:]), (None, True, ["鎖定"]))
+        app.needs_pin = lambda: False
+        app.locked = True
+        app.unlocked()
+        self.assertEqual(app.duo["face"], "clock")
+
+    def test_pairing(self):
+        fake = self.fake()
+        fake.open("主電腦")
+        fake.win.click("重新配對連接助手")
+        self.assertTrue(fake.helper.on and fake.helper.pairing)
+        fake.hear("code", code="012345", name="MAIN-PC")
+        self.shows(fake, "012 345")
+        fake.win.click("相同")
+        self.assertEqual(fake.helper.sent[-1], {"answer": True})
+        fake.hear("paired", name="MAIN-PC")
+        self.shows(fake, "配對完成")
+        fake.win.click("完成")
+        self.assertFalse(fake.helper.on)                # 沒有開著陪伴模式就不用聽
+        fake.hear("code", code="999999", name="別人")     # 沒有在配對時不能跳出來
+        self.assertNotIn("999 999", fake.win.texts())
+        fake.win.click("重新配對連接助手")
+        fake.hear("pair-failed")
+        fake.win.click("再試一次")
+        self.assertTrue(fake.helper.pairing)
+        fake.win.click("取消")
+        self.assertIsNone(fake.helper.pairing)
+        fake.win.click("重新配對連接助手")
+        fake.app.home()                                 # 配對到一半按電源鍵離開
+        self.assertEqual((fake.helper.on, fake.app.pairing_page), (False, None))
+        fake.open("主電腦")
+        fake.win.click("顯示歌詞")
+        mate = sys.modules["phosphor.mate"]
+        self.assertEqual(fake.core.read_line(mate.LYRICS_FILE), "on")
+        fake.win.click("顯示歌詞")
+        self.assertEqual(fake.core.read_line(mate.LYRICS_FILE), "off")
 
 
 class Ui(unittest.TestCase):

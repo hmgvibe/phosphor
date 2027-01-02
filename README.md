@@ -40,6 +40,12 @@ sudo ./build.sh
 - **短按電源鍵**是返回鍵：串流 → Moonlight → 主畫面；瀏覽器、終端機和其他頁面 → 主畫面。已經在主畫面時是**熄屏**，再按一下或碰螢幕就亮回來；有設定 PIN 時要重新輸入（可以在「菜單」關掉）。快速連按兩下會直接關閉 Moonlight。
 - 串流的聲音只從主電腦出；Surface 只有開著瀏覽器時才出聲。
 - **音量鍵**調整 Surface 的螢幕亮度；瀏覽器開著時改為調音量。
+- **陪伴模式**（開發中，還沒有入口）：不傳畫面，只傳資料，幾乎不占 Wi-Fi。時鐘、遊戲、媒體三個畫面跟著主電腦自動切換，也可以左右滑自己選；往上滑打開啟動台。
+  - 主電腦要執行「Phosphor 連接助手」（`helper/`）。到「菜單」→「主電腦」按「配對連接助手」，兩邊的六位數一樣就都按「相同」。之後打開陪伴模式就會自動連上。
+  - 啟動台的程式是主電腦上的一個資料夾，在助手的選單按「編輯啟動台」，把捷徑放進去就會出現，最多八個。
+  - FPS 要先在助手的選單按「允許讀取 FPS…」，再登出並重新登入 Windows。遊戲沒有自動認出來時，也在選單裡指定。
+  - 歌詞預設關閉。打開後，歌名和歌手會送到 lrclib.net 查詢。
+  - 待辦、倒數日、便箋和遊戲筆記存在 `~/.config/surface-display/companion.json`，更新系統會帶過去，不會送到主電腦。
 - **瀏覽器**：沒有預裝。到「菜單」→「瀏覽器」按「安裝 Brave」，會從 Brave 官方的 GitHub 下載（約 220 MB，安裝後約 490 MB）。單指左右滑動可以換上一頁、下一頁，內建擋廣告。開著時每天檢查一次新版，下載好後在下次打開時換上。短按電源鍵關閉並回到主畫面，下次恢復分頁；關不掉時再按一次會強制結束。以前裝的 Firefox 和資料會留著，可以在同一頁打開或移除。
 - **看影片的發熱**：瀏覽器會告訴網站不能播 AV1，因為 Surface Pro 7 的顯示晶片不能解 AV1，只能靠處理器硬算；網站會改給 VP9、HEVC 或 H.264。開著瀏覽器時，「降溫模式」把處理器最高速度限制在 60%，關閉後還原；可以在「瀏覽器」頁關掉。用超過一分鐘後，那一頁會顯示上次的最高溫度，以及影片是不是由顯示晶片解碼。
 - **懸浮鍵盤**：在瀏覽器裡碰到輸入欄位就會出現，按住上方可以拖動。支援拼音（繁體、簡體）、英文、符號、方向鍵和複製貼上；網址、密碼這類欄位先用英文。按「收起」後會留下小按鈕，要用時再按。
@@ -87,6 +93,8 @@ sudo ./build.sh
 - **開機動畫**：Plymouth 主題，由 `tools/make-splash.py` 產生，改設計後重新執行再提交。`phosphor-handover` 會等動畫播完才交接，最後一張留到 Sway 接手；15 秒沒接手就改顯示文字。要看完整開機訊息，在開機選單按 `e`，刪掉 `quiet splash` 並加上 `nosplash`。
 - **更新隨身碟時保留設定**：`tools/backup-settings.py` 從舊隨身碟取出 Wi-Fi、配對和畫質，`tools/add-settings.py` 放進新映像，第一次開機自動還原。這兩步都在自己的電腦上做，含設定的檔案不要上傳。
 - **瀏覽器**：`surface-browser` 負責安裝、更新、移除、打開和關閉，程式在 `~/.local/share/phosphor/brave`，個人資料在 `~/.config/phosphor-brave`；共用設定在 `/etc/brave/policies/managed/phosphor.json`（關閉獎勵、錢包、VPN、AI 和使用統計）。下載走 HTTPS，並核對官方公布的 SHA-256。`share/surface/no-av1` 是用 `--load-extension` 載入的小擴充功能，只負責回答「不能播 AV1」。Firefox 改用 `media.av1.enabled=false`。
+- **陪伴模式**：`phosphor/companion.py` 是外框、手勢和配對，`faces.py` 是各個畫面，`draw.py` 畫山脈和唱片，`mate.py` 是資料，`peer.py` 是連線。主電腦連到 Surface 的 TCP 8560，一行一則 JSON；離開陪伴模式就不再聽。用 CPU 繪圖，所以唱片只有中間的封面在轉。
+- **連接助手**：`helper/`，C# 的系統匣程式，要有 .NET 10。用 `dotnet publish helper/PhosphorLink.csproj -c Release -o 輸出資料夾` 產生一個 `PhosphorLink.exe`。不需要系統管理員權限，也不裝驅動，所以沒有處理器溫度，改顯示時脈。沒有連線時不讀任何資料。
 - **降溫模式**：`surface-browser` 開著時調低 `intel_pstate/max_perf_pct` 和各核心的 `energy_performance_preference`，權限由 `/etc/tmpfiles.d/phosphor-cpu.conf` 開放給 video 群組。影片是否用硬體解碼，是看 `/proc/<pid>/fdinfo` 的 `drm-engine-video` 有沒有增加。
 - **懸浮鍵盤**：`surface-keyboard`，在瀏覽器、終端機和替檔案命名時使用。用 `input-method-v2` 送中文、`virtual-keyboard-v1` 送按鍵，拼音由 librime 處理；選字習慣存在 `~/.config/surface-display/rime`，不會傳出去。
 - **檔案**：畫面在 `phosphor/storage.py`，動作在 `share/surface/files.py`。跨裝置移動會先完整複製再刪除原檔；沒複製完的檔案以 `.複製中-` 開頭，失敗或取消時清掉。隨身碟由 `surface-usb`（root）掛載到 `/run/media/surface`，不碰內建硬碟和開機用的隨身碟。
@@ -108,6 +116,7 @@ GitHub 建置並通過測試後只會存成草稿，在自己的電腦簽章後�
 
 ## 安全設計
 
+- 陪伴模式由主電腦連到 Surface，主電腦不用開放連接埠。TLS 1.3；配對時兩邊比對六位數，之後主電腦只認那張憑證，Surface 只存密鑰的雜湊值，主電腦的密鑰用 Windows 帳號加密。Surface 只能要求固定的幾種動作（播放控制、音量、麥克風靜音、截圖、打開啟動台裡的捷徑），不能執行別的指令。
 - 從隨身碟開機時，內建硬碟（NVMe）一出現就設為唯讀，也不會自動掛載。只有使用者在畫面上確認「安裝到這台 Surface」時才會暫停。
 - 擴展分割區前，會確認開機磁碟是 USB，而且 UUID 相符。
 - 沒有密碼可以登入，防火牆預設擋掉連入。**沒有設定 PIN 與加密時，任何拿到 Surface 的人都能讀取全部資料**，包括 Wi-Fi 密碼和主電腦的配對。
@@ -130,6 +139,7 @@ GitHub 建置並通過測試後只會存成草稿，在自己的電腦簽章後�
 | `overlay/usr/local/sbin/surface-slot`、`surface-update` | 兩個系統區與自動更新 |
 | `overlay/usr/local/sbin/surface-vault` | 開機 PIN 與加密 |
 | `overlay/usr/local/bin/surface-rotate`、`sbin/surface-sensor` | 螢幕方向，以及讓方向感應器出現 |
+| `helper/` | 主電腦的連接助手；`helper/tests/` 是它的測試，在 Windows 執行 |
 | `tools/preview-ui.py` | 用實際的程式產生每一頁的預覽（橫放與直放） |
 | `tools/sign-release.py` | 簽章並發布更新 |
 | `tests/` | `python tests/test_static.py` 可在 Windows 執行 |

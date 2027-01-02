@@ -251,13 +251,36 @@ def key(text, action, *css, repeat=False, on_release=False):
 EDGE = 64  # 主畫面左側預留的空間，讓大字能往左移，抵銷字型本身的留白
 
 
-def set_ink_text(w, text, px, line=1):
-    """設定文字，並讓筆畫（不是字框）的左緣對齊。字級用屬性設定，這樣不必等樣式載入就能量。"""
+BASE = {}
+
+
+def set_text(w, text, px, line=1, thin=False):
+    """設定文字和字級。line 是行高的倍數；0 是讓文字框的下緣剛好在基線上，大小不同的字才能對齊。
+    thin 是細體，數字每個一樣寬，每秒更新時才不會左右晃；這套字型同樣字級比較小，所以放大到一樣高。"""
     attrs = Pango.AttrList()
-    attrs.insert(Pango.attr_size_new_absolute(px * Pango.SCALE))
+    attrs.insert(Pango.attr_size_new_absolute(round(px * (1.128 if thin else 1) * Pango.SCALE)))
+    if thin:       # 中日韓字型套件沒有細體；這一套的數字和它是同一個設計
+        attrs.insert(Pango.attr_family_new("Source Sans 3"))
+        attrs.insert(Pango.attr_weight_new(Pango.Weight.LIGHT))
+        attrs.insert(Pango.attr_font_features_new("tnum"))
+        attrs.insert(Pango.attr_letter_spacing_new(int(-px * .03) * Pango.SCALE))
+    if line == 0:          # 兩種字型的上下留白不同，所以量一次；上方補到一樣高（字級的 .872 倍）
+        if thin not in BASE:
+            layout = w.create_pango_layout("0")
+            layout.set_attributes(attrs)
+            high = layout.get_size()[1]
+            under = high - layout.get_baseline()
+            BASE[thin] = 1 - 2 * under / high, max(0, .872 - (high - 2 * under) / Pango.SCALE / px)
+        line, lack = BASE[thin]
+        w.set_margin_top(round(lack * px))
     if line != 1:
         attrs.insert(Pango.attr_line_height_new(line))
     w.set_attributes(attrs)
     w.set_label(text)
+
+
+def set_ink_text(w, text, px, line=1, thin=False):
+    """設定文字，並讓筆畫（不是字框）的左緣對齊。字級用屬性設定，這樣不必等樣式載入就能量。"""
+    set_text(w, text, px, line, thin)
     ink, _ = w.get_layout().get_pixel_extents()
     w.set_margin_start(max(0, EDGE - ink.x))

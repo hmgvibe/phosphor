@@ -77,8 +77,8 @@ class Widget:
         child.name = name
         self.append(child)
 
-    def add_controller(self, _):
-        pass
+    def add_controller(self, c):
+        self.__dict__.setdefault("controllers", []).append(c)
 
     def set_group(self, other):
         self.group = other.group = getattr(other, "group", None) or [other]
@@ -108,6 +108,19 @@ class Widget:
 
     def get_text(self):
         return self.k.get("text", "")
+
+    def set_text(self, text, *_):
+        self.k["text"] = text
+        self.emit("changed")
+
+    def get_property(self, name):
+        return self.k.get(name.replace("-", "_"), "")
+
+    def get_color(self):
+        return types.SimpleNamespace(red=-1, green=-1, blue=-1, alpha=1)     # 預覽時換成網頁的 currentColor
+
+    def queue_draw(self):
+        pass
 
     def get_active(self):
         return self.k.get("active", False)
@@ -168,11 +181,12 @@ def tick():
 
 
 def install():
-    gtk, kinds = module("Gtk", **{n: Enum() for n in ("Orientation", "Align", "Justification", "Overflow", "PolicyType")}), {}
+    gtk, kinds = module("Gtk", **{n: Enum() for n in (
+        "Orientation", "Align", "Justification", "Overflow", "PolicyType", "WrapMode", "ContentFit", "PropagationPhase", "PickFlags", "EventSequenceState")}), {}
     # 每種元件各有自己的類別，名稱和 GTK 一樣
     gtk.__getattr__ = lambda name: kinds.setdefault(name, type(name, (Widget,), dict.fromkeys(("new_for_filename", "new_from_file"), classmethod(lambda c, f: c(file=f)))))
     glib = module("GLib", timeout_add=add, timeout_add_seconds=lambda s, f, *a: add(s * 1000, f, *a),
                   idle_add=lambda f: f(), source_remove=lambda i: timers.pop(i, None), Error=type("Error", (Exception,), {}))
     repo = module("gi.repository", Gtk=gtk, GLib=glib, Gdk=module("Gdk"), Gio=module("Gio", ApplicationFlags=Enum()), Graphene=module("Graphene"),
-                  Pango=module("Pango", EllipsizeMode=Enum()), Gtk4LayerShell=module("Gtk4LayerShell", Edge=Enum(), Layer=Enum(), KeyboardMode=Enum()))
+                  Pango=module("Pango", EllipsizeMode=Enum(), WrapMode=Enum()), Gtk4LayerShell=module("Gtk4LayerShell", Edge=Enum(), Layer=Enum(), KeyboardMode=Enum()))
     sys.modules.update({"gi": module("gi", require_version=lambda *a: None, repository=repo), "gi.repository": repo})

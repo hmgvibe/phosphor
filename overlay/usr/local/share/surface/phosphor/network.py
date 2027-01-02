@@ -67,7 +67,7 @@ class Network:
         self.page("主電腦", self.finder(6, 2),
                   side=[label("目前使用", "state", xalign=0), label(core.read_line(core.HOST_FILE) or "還沒設定", "big", wrap=True, xalign=0),
                         label("選好後會開始配對，請在主電腦的 Apollo 輸入畫面上的 PIN。已配對過會直接結束。", "state", wrap=True, xalign=0, margin_top=24)],
-                  foot=[pair(button("手動輸入", lambda: self.host_input(self.host_page)), button("打開 Moonlight", moonlight)), again])
+                  foot=[*self.mate_host(), pair(button("手動輸入", lambda: self.host_input(self.host_page)), button("打開 Moonlight", moonlight)), again])
         again.grab_focus()
 
     def finder(self, limit, columns, found=lambda: None):
