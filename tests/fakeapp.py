@@ -193,6 +193,7 @@ SCENES = {
     "主畫面": [page("home")],
     "主畫面：第一次使用": [unset, page("home")],
     "主畫面：有更新": [lambda f: f.files.update({f.core.UPDATE_STATE + "ready": "135"}), page("home")],
+    "主畫面：文字畫質": [put(QUALITY_FILE="text"), page("home")],
     "電源": [page("home"), page("power_popup")],
     "菜單": [page("home"), page("settings_page")],
     "菜單：還沒加密": [unset, page("home"), page("settings_page")],

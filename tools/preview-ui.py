@@ -107,7 +107,7 @@ def draw(w, where="stack", even=False):
         if a > 0 and where == "row":
             style += f"width:{a}px;"
     across, down = ALIGN[k.get("halign", "FILL")], ALIGN[k.get("valign", "FILL")]
-    wrap, loose = None, "" if "key" in w.css or "size_request" in k else "min-width:0;"
+    wrap, loose = None, "" if w.css & {"key", "thumb"} or "size_request" in k else "min-width:0;"
     if where in ("row", "column"):
         main, other, axis = (across, down, "hexpand") if where == "row" else (down, across, "vexpand")
         grow = even or expands(w, axis)
@@ -146,7 +146,7 @@ def style():
 
 FRAME = """*{box-sizing:content-box;margin:0}
 .screen{width:2736px;height:1824px;position:relative;overflow:hidden;display:grid;line-height:1.448;font-family:"Noto Sans TC","Noto Sans CJK TC","Noto Sans SC","Microsoft JhengHei",sans-serif}
-.screen.tall{width:1824px;height:2736px}.screen *{scrollbar-width:none}.screen>*{min-height:0;min-width:0}.screen button{font-family:inherit;line-height:inherit;cursor:pointer;text-align:left}.screen button>span{overflow:hidden;text-overflow:ellipsis}
+.screen.tall{width:1824px;height:2736px}.screen *{scrollbar-width:none}.seg>*{z-index:1}.seg>.thumb{z-index:0}.screen>*{min-height:0;min-width:0}.screen button{font-family:inherit;line-height:inherit;cursor:pointer;text-align:left}.screen button>span{overflow:hidden;text-overflow:ellipsis}
 .screen button.disabled{pointer-events:none}entry{box-sizing:content-box}entry i{width:3px;height:1.2em;background:currentColor;margin-left:4px}prog{display:block}
 .tall cam{transform:rotate(-90deg);height:auto;width:1400px}cam{display:block;height:100%;background:radial-gradient(circle at 50% 38%,#e9c7a6 0 13%,transparent 13.3%),radial-gradient(ellipse at 50% 104%,#4a6a8c 0 42%,transparent 42.3%),linear-gradient(#8fa3ad,#c6b79d)}"""
 

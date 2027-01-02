@@ -1355,6 +1355,20 @@ class Layout(unittest.TestCase):
                 fake.app.set_tall(False)
                 self.assertEqual(clean(self.preview.draw(fake.win.get_child())), clean(across))
 
+    def test_quality_width(self):
+        """換畫質時只有說明會變，不能撐開面板：要放得進直放時的半邊（744），而且可以縮短。"""
+        for tall in (False, True):
+            fake = self.fake(tall)
+            home = fake.open("主畫面")
+            detail = next(w for w in home.walk() if "detail" in w.css)
+            self.assertIn("ellipsize", detail.k)
+            for (key, name, _), size in zip(fake.core.QUALITY, ("1824 × 1216", "2736 × 1824", "2736 × 1824", "2736 × 1824")):
+                home.click(name)
+                text = detail.get_label()
+                self.assertEqual(fake.core.read_quality(), key)
+                self.assertTrue(text.startswith(" × ".join(reversed(size.split(" × "))) if tall else size), text)
+                self.assertLess(sum(34 if ord(c) > 0x2e80 else 21 for c in text), 744, text)
+
     def test_menu_direction(self):
         fake = self.fake()
         menu = fake.open("菜單")

@@ -170,12 +170,11 @@ class Home:
         row.append(live["state"])
         for w in (row, label(host, "host", xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=12), live["message"]):
             info.append(w)
-        detail = label("", "detail", margin_bottom=24)
+        detail = label("", "detail", margin_bottom=24, ellipsize=Pango.EllipsizeMode.END)   # 再長也不能撐開面板
         keys = [k for k, _, _ in core.QUALITY]
 
         def describe(*_):
-            note = core.QUALITY[keys.index(core.read_quality())][2]
-            detail.set_label(note + ("　直放" if self.tall else ""))
+            detail.set_label(core.quality_note(core.read_quality(), self.tall))
         seg, _ = segments([name for _, name, _ in core.QUALITY], keys.index(core.read_quality()),
                           lambda i: (core.write_line(core.QUALITY_FILE, keys[i]), describe()))
         primary = button("連線", lambda: self.session("stream", core.read_quality()), "main", "go")

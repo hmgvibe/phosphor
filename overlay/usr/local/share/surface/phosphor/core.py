@@ -49,9 +49,16 @@ LOG_FILE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.
 QUALITY = [
     ("wifi", "省頻寬", "1824 × 1216　15 Mbps"),
     ("full", "全解析度", "2736 × 1824　40 Mbps"),
-    ("text", "文字", "2736 × 1824　4:4:4　每秒 30 幀　40 Mbps"),
+    ("text", "文字", "2736 × 1824　4:4:4　30 幀　40 Mbps"),
     ("full444", "最清晰", "2736 × 1824　4:4:4　80 Mbps"),
 ]
+
+
+def quality_note(key, tall):
+    """畫質的說明。直放時長寬對調，和實際串流的解析度一樣。"""
+    size, _, rest = next(note for k, _, note in QUALITY if k == key).partition("　")
+    return (" × ".join(reversed(size.split(" × "))) if tall else size) + "　" + rest
+
 
 LIBCAMERA_LOG = os.path.expanduser("~/.local/state/libcamera.log")  # 留到下次開機，可從隨身碟讀出來查問題
 CAMERA_LOG = "/run/surface-camera.log"
