@@ -94,7 +94,7 @@ def draw(w, where="stack", even=False):
     if not shown(w):
         return ""
     kind, k = type(w).__name__, w.k
-    if kind == "Picture":
+    if kind in ("Picture", "Image"):
         body, style = "", css(display="block", width="auto")
     else:
         body, style = inner(w, kind)
@@ -111,7 +111,7 @@ def draw(w, where="stack", even=False):
     if where in ("row", "column"):
         main, other, axis = (across, down, "hexpand") if where == "row" else (down, across, "vexpand")
         grow = even or expands(w, axis)
-        cut = "ellipsize" in k or k.get("wrap") or kind not in ("Label", "Picture") and bendable(w)
+        cut = "ellipsize" in k or k.get("wrap") or kind not in ("Label", "Picture", "Image") and bendable(w)
         flex = ("1 1 0" if even else "1 1 auto" if grow else f"0 {1 if cut and where == 'row' else 0} auto") + ";" + (
             "min-width:0;" if cut and where == "row" else "") + ("min-height:0;" if kind == "ScrolledWindow" else "")
         if grow and main != "stretch":      # 多出來的空間留在外面
@@ -131,7 +131,7 @@ def draw(w, where="stack", even=False):
     names += ["checked"] * bool(k.get("active")) + ["disabled"] * (k.get("sensitive", True) is False)
     tag = TAGS.get(kind, "lab" if kind == "Label" else "div")
     attrs = f' class="{" ".join(names)}" style="{style}"'
-    out = f'<img src="{picture(k["file"])}"{attrs}>' if kind == "Picture" else f"<{tag}{attrs}>{body}</{tag}>"
+    out = f'<img src="{picture(k["file"])}"{attrs}>' if kind in ("Picture", "Image") else f"<{tag}{attrs}>{body}</{tag}>"
     return f'<div style="{wrap}">{out}</div>' if wrap else out
 
 

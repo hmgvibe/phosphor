@@ -56,11 +56,16 @@ PAGE, SIDE = 1544, 960   # 內容和右邊面板的寬度，加上邊距剛好�
 
 
 def art(name):
-    """置中的圖示，不縮放。"""
-    w = Gtk.Picture.new_for_filename(ART + name + ".png")
-    w.set_can_shrink(False)
+    """圖示（54 x 54）或 logo，不縮放。Gtk.Picture 會依分到的寬度要求等比的高度，所以圖示用 Gtk.Image，卡片才不會被撐高。"""
+    if name == "logo":
+        w = Gtk.Picture.new_for_filename(ART + name + ".png")
+        w.set_can_shrink(False)
+        w.set_halign(Gtk.Align.START)      # 分到的寬度比圖大，靠左才會對齊時鐘
+    else:
+        w = Gtk.Image.new_from_file(ART + name + ".png")
+        w.set_pixel_size(54)
+        w.set_halign(Gtk.Align.CENTER)
     w.set_can_target(False)
-    w.set_halign(Gtk.Align.CENTER)
     w.set_valign(Gtk.Align.CENTER)
     return w
 

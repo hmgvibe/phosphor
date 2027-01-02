@@ -170,7 +170,7 @@ def tick():
 def install():
     gtk, kinds = module("Gtk", **{n: Enum() for n in ("Orientation", "Align", "Justification", "Overflow", "PolicyType")}), {}
     # 每種元件各有自己的類別，名稱和 GTK 一樣
-    gtk.__getattr__ = lambda name: kinds.setdefault(name, type(name, (Widget,), {"new_for_filename": classmethod(lambda c, f: c(file=f))}))
+    gtk.__getattr__ = lambda name: kinds.setdefault(name, type(name, (Widget,), dict.fromkeys(("new_for_filename", "new_from_file"), classmethod(lambda c, f: c(file=f)))))
     glib = module("GLib", timeout_add=add, timeout_add_seconds=lambda s, f, *a: add(s * 1000, f, *a),
                   idle_add=lambda f: f(), source_remove=lambda i: timers.pop(i, None), Error=type("Error", (Exception,), {}))
     repo = module("gi.repository", Gtk=gtk, GLib=glib, Gdk=module("Gdk"), Gio=module("Gio", ApplicationFlags=Enum()), Graphene=module("Graphene"),
