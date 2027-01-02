@@ -31,6 +31,7 @@ button.icon { min-width: 112px; min-height: 112px; padding: 0; border-radius: 56
 .state { font-size: 36px; color: @dim; }
 .date, .dim { color: @dim; }
 .detail { font-size: 34px; color: @dim; }
+.away { opacity: 0; }
 .head { font-size: 34px; color: @dim; }
 .warn { color: @bad; font-size: 38px; }
 .dot { font-size: 34px; color: @faint; }
@@ -254,6 +255,7 @@ button:active { transform: scale(0.97); }
 button.setting:active, .entry button:active { transform: none; }
 button.option { animation: rise 240ms ease-out; }
 .seg button { transition: color 240ms ease-out; }
+.swap { transition: opacity 200ms ease-out; }
 .thumb { transition: transform 260ms cubic-bezier(0.2, 0, 0, 1); }
 .track { transition: background-color 180ms ease-out; }
 .knob { transition: margin-left 180ms ease-out, background-color 180ms ease-out; }

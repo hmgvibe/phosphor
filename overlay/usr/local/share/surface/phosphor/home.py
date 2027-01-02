@@ -104,7 +104,7 @@ class Home:
         def keep(path, changed=lambda on: None):
             return lambda on: (core.write_line(path, "on" if on else "off"), changed(on))
         info = [label("快速設定", "head", xalign=0),
-                switch("自動連線", "主電腦一開機就亮屏並連線", core.read_line(core.AUTO_FILE) != "off", keep(core.AUTO_FILE)),
+                switch("自動連線", "主電腦一開機就亮屏，進入主畫面選的模式", core.read_line(core.AUTO_FILE) != "off", keep(core.AUTO_FILE)),
                 switch("介面動畫", "換頁、彈窗和按鈕", core.read_line(core.MOTION_FILE) != "off", keep(core.MOTION_FILE, self.set_motion))]
         ways = [("off", "橫放"), ("90", "直放"), ("270", "直放反向")]
         now = core.direction()
@@ -165,6 +165,7 @@ class Home:
             info.append(live["message"])
             foot.append(primary)
             return primary, lambda tall: None
+        chosen = core.companion()
         row = box(False, gap=20)
         live["dot"] = label("●", "dot")
         live["state"] = label("正在確認主電腦…", "state", xalign=0)
@@ -173,13 +174,36 @@ class Home:
         for w in (row, label(host, "host", xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=12), live["message"]):
             info.append(w)
         detail = label("", "detail", margin_bottom=24, ellipsize=Pango.EllipsizeMode.END)   # 再長也不能撐開面板
+        stream, mate = box(gap=28), box(gap=12, valign=Gtk.Align.CENTER, can_target=False)
+        for text in ("時鐘、遊戲、媒體，跟著主電腦切換", "只傳資料，幾乎不占 Wi-Fi" if self.peer.known() else "還沒配對連接助手，進去後可以配對"):
+            mate.append(label(text, "detail", ellipsize=Pango.EllipsizeMode.END))
+
+        def switched(on):
+            """畫質和陪伴模式的說明疊在同一個位置，只換顯示哪一個，切換時版面不會動。"""
+            stream.set_sensitive(not on)
+            for w, hidden in ((stream, on), (mate, not on)):
+                (w.add_css_class if hidden else w.remove_css_class)("away")
+
+        def switch_to(i):
+            core.write_line(core.MODE_FILE, ("stream", "companion")[i])
+            switched(bool(i))
+        modes, _ = segments(["延伸螢幕", "陪伴"], int(chosen), switch_to)
+        modes.set_margin_top(32)
+        info.append(modes)
         keys = [k for k, _, _ in core.QUALITY]
 
         def describe(*_):
             detail.set_label(core.quality_note(core.read_quality(), self.tall))
         seg, _ = segments([name for _, name, _ in core.QUALITY], keys.index(core.read_quality()),
                           lambda i: (core.write_line(core.QUALITY_FILE, keys[i]), describe()))
-        primary = button("連線", lambda: self.session("stream", core.read_quality()), "main", "go")
-        for w in (seg, detail, primary):
-            foot.append(w)
+        stream.append(seg)
+        stream.append(detail)
+        place = Gtk.Overlay(child=stream)
+        place.add_overlay(mate)
+        for w in (stream, mate):
+            w.add_css_class("swap")
+        switched(chosen)
+        primary = button("連線", lambda: self.mate_page() if core.companion() else self.session("stream", core.read_quality()), "main", "go")
+        foot.append(place)
+        foot.append(primary)
         return primary, describe

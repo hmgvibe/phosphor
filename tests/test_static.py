@@ -1906,6 +1906,48 @@ class Together(_Pages, unittest.TestCase):
         fake.hear("game", name="範例遊戲", id="game", played=0, fps="ok")      # 還在路上的資料
         self.assertIsNone(app.mate.run)
 
+    def test_entry(self):
+        """主畫面選「陪伴」後，同一個「連線」進入陪伴模式；自動連線也跟著選擇。自己離開後不會又自動進去。"""
+        fake = self.fake()
+        app, core, now = fake.app, fake.core, [0]
+        home = fake.open("主畫面")
+        home.click("陪伴")
+        self.assertEqual(core.read_line(core.MODE_FILE), "companion")
+        home.click("連線")
+        self.assertEqual((app.duo["face"], app.busy), ("clock", 0))
+        app.power_key()
+        self.assertTrue(app.live)
+        core.time.monotonic = lambda: now[0]
+        sys.modules["phosphor.link"].time = core.time
+        app.idle = lambda: now[0]
+
+        def wait(seconds, online):
+            for _ in range(int(seconds / 5)):
+                now[0] += 5
+                app.decide(online)
+                fake.flush()
+        wait(60, True)
+        self.assertFalse(app.mated)
+        wait(60, False)
+        fake.helper.paired = False                      # 沒配對就不自動進去
+        wait(60, True)
+        self.assertFalse(app.mated)
+        wait(900, False)                                # 熄屏後主電腦開機：亮起來並進入
+        fake.helper.paired = True
+        self.assertEqual((app.auto.blank, app.mated), (True, False))
+        self.assertTrue(app.locked)
+        wait(30, True)                                  # 熄屏後要輸入 PIN 的話，不會自己亮起來
+        self.assertEqual((app.auto.blank, app.mated), (True, False))
+        app.locked = False
+        fake.ran.clear()
+        wait(10, True)
+        self.assertEqual((app.auto.blank, app.mated, app.busy), (False, True, 0))
+        self.assertIn(["surface-brightness", "on"], fake.ran)
+        app.home()
+        fake.app.win.click("延伸螢幕")
+        fake.app.win.click("連線")
+        self.assertEqual((core.companion(), app.kind, app.mated), (False, "stream", False))
+
     def test_lock(self):
         """熄屏後要輸入 PIN 的話，解鎖後回到陪伴模式，解鎖前看不到內容。"""
         fake, app, _ = self.start()

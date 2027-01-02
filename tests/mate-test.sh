@@ -72,7 +72,7 @@ if text | grep -E '^page_.*=fail|CRITICAL|Gtk-WARNING|Theme pars|Traceback|^stop
 [ "$(text | grep -c '^page_.*=ok')" -ge 38 ] || { echo '沒有通過：有頁面沒走到' >&2; bad=1; }
 check 'font=.*SourceSans3.*Light'
 check 'font_default=.*NotoSansCJK'      # 其他頁面的英數字不能換掉
-for t in swipe_up swipe_down swipe_card typing typing_done swipe_page paired link turn tap leave; do check "$t=ok"; done
+for t in swipe_up swipe_down swipe_card typing typing_done swipe_page entry paired link turn tap leave; do check "$t=ok"; done
 code=$(sed -n 's/^PC: code //p' "$W/pc.txt" | head -1)
 [ -n "$code" ] && check "code=$code" || { echo '沒有通過：配對的數字' >&2; bad=1; }
 for t in '"do": "seek"' '"do": "play"'; do grep -qF "$t" "$W/pc.txt" || { echo "主電腦沒有收到 $t" >&2; bad=1; }; done

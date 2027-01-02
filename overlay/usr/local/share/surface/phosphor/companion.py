@@ -40,6 +40,8 @@ class Companion:
 
     def mate_leave(self):
         """回到主畫面：不再聽主電腦的連線，配對到一半也取消。"""
+        if self.mated:
+            self.auto.hold = True        # 和自己離開串流一樣，主電腦重新上線以前不要又自動進去
         self.mated, self.mate_memory, self.pairing_page = False, None, None
         self.peer.stop()
         if self.mate:

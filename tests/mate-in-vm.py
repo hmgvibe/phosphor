@@ -178,6 +178,24 @@ def steps(f):
     yield 2
     test("swipe_page", app.duo["pick"] == "game", app.duo["pick"])
 
+    # 從主畫面進入：選「陪伴」再按「連線」，面板的其他東西不能移動
+    f.fresh()
+    core.write_line(core.HOST_FILE, "192.0.2.1")
+    app.home()
+    yield 1
+    go = lambda: f.bounds(inside(f.find(lambda w: isinstance(w, Gtk.Label) and w.get_label() == "連線"), Gtk.Button))
+    before = go()
+    say("SHOT home")
+    yield 1.5
+    f.click("陪伴")
+    yield 1
+    still = go() == before
+    say("SHOT home-companion")
+    yield 1.5
+    f.click("連線")
+    yield 1
+    test("entry", still and app.mated and app.duo, before)
+
     # 和外面的假主電腦配對、連線
     f.fresh()
     app.mate_pair()

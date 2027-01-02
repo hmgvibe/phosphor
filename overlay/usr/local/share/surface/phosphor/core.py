@@ -24,6 +24,7 @@ _spec.loader.exec_module(files)
 CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "surface-display")
 HOST_FILE = os.path.join(CONF, "host")
 QUALITY_FILE = os.path.join(CONF, "quality")
+MODE_FILE = os.path.join(CONF, "mode")  # 「連線」進入哪一個：companion 是陪伴模式，其他是延伸螢幕
 AUTO_FILE = os.path.join(CONF, "auto")  # 內容是 off 時不自動連線
 MOTION_FILE = os.path.join(CONF, "motion")  # 內容是 off 時不播放介面動畫
 CAMERA_FILE = os.path.join(CONF, "camera")  # 傳到主電腦要用的鏡頭和色彩，例如 CAMF 0
@@ -269,6 +270,11 @@ def write_line(path, text):
 def read_quality():
     saved = read_line(QUALITY_FILE)
     return saved if saved in [q[0] for q in QUALITY] else QUALITY[0][0]
+
+
+def companion():
+    """主畫面選的是不是陪伴模式。"""
+    return read_line(MODE_FILE) == "companion"
 
 
 INSTALLED = "/etc/phosphor-installed"   # 有這個檔案：系統已經在內建硬碟上
@@ -761,7 +767,7 @@ def report_text(when=None):
     parts = [("版本", read_line("/etc/phosphor-version") or "?"), ("系統檢查", run(["surface-check"])[1]),
              ("自我檢查", selftest_text(read_selftest())),
              ("串流成績", "\n".join("　".join(stream_text(r)) for r in read_streams()[-20:]) or "沒有"),
-             ("設定", "\n".join(f"{n}：{read_line(os.path.join(CONF, n)) or '預設'}" for n in ("quality", "portrait", "auto", "motion", "update"))),
+             ("設定", "\n".join(f"{n}：{read_line(os.path.join(CONF, n)) or '預設'}" for n in ("mode", "quality", "portrait", "auto", "motion", "update"))),
              ("更新", read_line(UPDATE_STATUS) or "沒有"), ("硬碟", read_line(DISK_STATUS) or "沒有"),
              ("沒有正常執行的服務", run(["systemctl", "--failed", "--no-legend", "--plain"])[1] or "沒有"),
              ("系統警告", run(["journalctl", "-b", "-p", "warning", "-n", "80", "--no-pager"])[1])]

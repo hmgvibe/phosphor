@@ -50,12 +50,17 @@ class Link:
             return
         idle = self.idle()
         free = not self.camera and idle >= (5 if self.live and not self.popup else 60)  # 在其他頁面或彈窗操作時不要打斷
+        mate = core.companion()       # 陪伴模式要配對過，而且不必先輸入 PIN，才自動進入
         action = self.auto.step(time.monotonic(), online, idle, self.mode() or self.mate_mode(),
-                                core.read_line(core.AUTO_FILE) != "off", free)
+                                core.read_line(core.AUTO_FILE) != "off" and (not mate or bool(self.peer.known()) and not self.needs_pin()), free)
         if action == "blank":
             self.darken()
         elif self.mode() == "browser" and action:
             self.background(lambda: core.run(["surface-brightness", "on"]), lambda _: None)
+        elif mate and action in ("connect", "try"):
+            self.auto.blank = False
+            self.background(lambda: core.run(["surface-brightness", "on"]), lambda _: None)
+            self.mate_page()
         elif action == "try":
             self.dark = True
             self.session("stream", core.read_quality(), auto=True)
