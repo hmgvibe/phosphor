@@ -131,6 +131,25 @@ def camera_text():
     return "可傳到主電腦" if read_line(SHARE_FILE) == "on" else "預覽畫質"
 
 
+class Settle:
+    """鏡頭剛啟動時，自動曝光會來回調整，畫面忽明忽暗。亮度穩定後才讓畫面出現；一直不穩定時，從第一張起最多等 limit 秒。"""
+    FRAMES, SPREAD, DARK = 10, .03, 16    # 連續幾張、亮度相差多少以內才算穩定；太暗時曝光多半還在調高
+
+    def __init__(self, limit=2.5):
+        self.limit, self.began, self.recent, self.done = limit, None, [], False
+
+    def ready(self, data, now):
+        """data：這一張的亮度資料。只抽樣，不必看完整張。"""
+        if not self.done:
+            self.began = self.began or now
+            part = data[1::3988]    # 4 的倍數，所以在 RGBA 裡每次都取到綠色
+            self.recent = (self.recent + [sum(part) / max(len(part), 1)])[-self.FRAMES:]
+            low, high = min(self.recent), max(self.recent)
+            self.done = now - self.began >= self.limit or (
+                len(self.recent) == self.FRAMES and low >= self.DARK and high - low <= high * self.SPREAD + 1)
+        return self.done
+
+
 def camera_pipeline(Gst, source, size, on_frame):
     """影像來源 → RGBA → on_frame(寬, 高, 資料)。on_frame 在 GStreamer 的執行緒裡執行。"""
     pipeline = Gst.parse_launch(

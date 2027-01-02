@@ -1244,6 +1244,61 @@ class Modules(unittest.TestCase):
                 self.assertEqual(wrong, set(), f"{p.name} 的 {c.co_name}")
 
 
+class Flicker(unittest.TestCase):
+    """鏡頭剛啟動時忽明忽暗的畫面不能顯示出來，換色彩也不能重新啟動鏡頭。"""
+
+    def settle(self, levels, limit=2.5):
+        """每秒 30 張，回傳第幾張開始顯示。"""
+        s = load_ui().Settle(limit)
+        for i, level in enumerate(levels):
+            if s.ready(bytes([255, max(0, min(255, round(level))), 0, 255]) * 9970, 100 + i / 30):
+                return i
+        return None
+
+    def test_settle(self):
+        steady = [100, 101, 100, 99] * 50
+        self.assertEqual(self.settle(steady), 9)
+        swing = [60, 90, 130, 150, 120, 90, 80, 105, 118, 108, 97, 102]     # 曝光來回修正
+        self.assertGreaterEqual(self.settle(swing + steady), len(swing) + 5)
+        self.assertGreaterEqual(self.settle([2 * 1.045 ** i for i in range(85)] + [84] * 50), 75)    # 從全黑慢慢調亮，到時間就顯示
+        self.assertGreaterEqual(self.settle([5] * 200), 74)                 # 房間真的很暗，也不能永遠不顯示
+        self.assertEqual(self.settle([80, 130] * 100), 75)
+        self.assertEqual(self.settle([80, 130] * 100, 1.5), 45)
+
+    def test_color_without_restart(self):
+        with unittest.mock.patch.dict(sys.modules), unittest.mock.patch.object(sys, "path", [str(UI.parent), str(ROOT / "tests"), *sys.path]):
+            import fakegtk
+            fakegtk.install()
+            from phosphor import camera, core
+        started, colors = [], []
+
+        class Source:
+            def find_property(self, name):
+                return True
+
+            def set_property(self, name, value):
+                if name == "saturation":
+                    colors.append(value)
+
+        class Pipeline:
+            def set_state(self, state):
+                started.append(state)
+        gst = types.SimpleNamespace(State=types.SimpleNamespace(PLAYING="play", NULL="stop"), ElementFactory=types.SimpleNamespace(make=lambda n: Source()))
+        core.camera_pipeline = lambda *a: Pipeline()
+        with tempfile.TemporaryDirectory() as d:
+            core.CAMERA_FILE = os.path.join(d, "camera")
+            page = camera.Camera()
+            page.camera = {"gst": gst, "names": ["CAMF", "CAMR"], "index": 0, "size": 0, "color": 0, "pipeline": None, "tried": 0,
+                           "note": fakegtk.Widget(), "choices": {n: fakegtk.Widget() for n in ("index", "size", "color")}}
+            page.start_camera()
+            page.next_camera("color")
+            self.assertEqual((started, colors), (["play"], [1.0, 1.3]))
+            self.assertEqual(page.camera["choices"]["color"].get_label(), "鮮豔")
+            self.assertEqual(core.read_line(core.CAMERA_FILE), "CAMF 1")
+            page.next_camera("index")
+            self.assertEqual((started, colors[-1]), (["play", "stop", "play"], 1.3))
+
+
 class BrowserPage(unittest.TestCase):
     """用假的 GTK 走過「瀏覽器」頁：安裝、進度、打開、移除，以及留著的 Firefox。"""
 

@@ -68,13 +68,13 @@ class Camera:
         source = Gst.ElementFactory.make("libcamerasrc")
         name = cam["names"][cam["index"]]
         source.set_property("camera-name", name)
-        if source.find_property("saturation"):
-            source.set_property("saturation", core.CAMERA_COLORS[cam["color"]][1])
-        cam.update(frames=0, shown=0, since=time.monotonic(), pending=False, picked=time.monotonic())
+        cam["source"] = source
+        self.color_camera(cam)
+        settle = core.Settle()       # 先留著上一個畫面，等新的亮度穩定再換，才不會閃
+        cam.update(frames=0, shown=0, settle=settle, since=time.monotonic(), pending=False, picked=time.monotonic())
         run_id = cam["run"] = object()
         cam["choices"]["index"].set_label("前鏡頭" if "CAMF" in name else "後鏡頭" if "CAMR" in name else name)
         cam["choices"]["size"].set_label("%d × %d" % core.CAMERA_SIZES[cam["size"]])
-        cam["choices"]["color"].set_label(core.CAMERA_COLORS[cam["color"]][0])
 
         def show(w, h, data):
             if self.camera is cam and cam["run"] is run_id:
@@ -85,11 +85,18 @@ class Camera:
 
         def frame(w, h, data):
             cam["frames"] += 1
-            if not cam["pending"]:  # 畫面還沒畫完就跳過這一張
+            if settle.ready(data, time.monotonic()) and not cam["pending"]:  # 畫面還沒畫完就跳過這一張
                 cam["pending"] = True
                 GLib.idle_add(lambda: (show(w, h, data), False)[1])
         cam["pipeline"] = core.camera_pipeline(Gst, source, core.CAMERA_SIZES[cam["size"]], frame)
         cam["pipeline"].set_state(Gst.State.PLAYING)
+
+    def color_camera(self, cam):
+        """套用色彩。拍攝中也能直接改，不必重新啟動鏡頭。"""
+        text, value = core.CAMERA_COLORS[cam["color"]]
+        if cam["source"].find_property("saturation"):
+            cam["source"].set_property("saturation", value)
+        cam["choices"]["color"].set_label(text)
 
     def watch_camera(self, cam):
         """每秒更新張數；出錯或 8 秒沒有畫面就換下一個大小，都試過才算失敗。"""
@@ -109,7 +116,7 @@ class Camera:
             else:
                 self.stop_pipeline(cam)
                 self.camera_failed("鏡頭沒有畫面\n" + "\n".join(cam["reasons"]))
-        elif cam["frames"]:
+        elif cam["frames"] and cam["settle"].done:
             cam["tried"] = 0
             rate = (cam["frames"] - cam["shown"]) / max(now - cam["since"], .1)
             cam["shown"], cam["since"] = cam["frames"], now
@@ -123,9 +130,12 @@ class Camera:
         if cam and cam["names"]:
             choices = {"index": cam["names"], "size": core.CAMERA_SIZES, "color": core.CAMERA_COLORS}[what]
             cam[what] = (cam[what] + 1) % len(choices)
-            cam["tried"] = 0
             name = cam["names"][cam["index"]]
             core.write_line(core.CAMERA_FILE, f"{'CAMR' if 'CAMR' in name else 'CAMF'} {cam['color']}")
+            if what == "color" and cam["pipeline"]:
+                self.color_camera(cam)
+                return
+            cam["tried"] = 0
             cam["note"].set_label("正在切換…")
             self.start_camera()
 

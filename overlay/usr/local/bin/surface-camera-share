@@ -63,7 +63,7 @@ def capture(w, h, fps, kbps, blank=False):
     pipeline = Gst.parse_launch(
         f"capsfilter name=size ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! videoscale ! "
         f"video/x-raw,format=I420,width={w},height={h} ! "
-        f"x264enc tune=zerolatency speed-preset=superfast threads=1 sliced-threads=false bitrate={kbps} key-int-max={fps} ! "
+        f"x264enc name=encoder tune=zerolatency speed-preset=superfast threads=1 sliced-threads=false bitrate={kbps} key-int-max={fps} ! "
         "video/x-h264,profile=main,stream-format=byte-stream,alignment=au ! "
         "appsink name=sink max-buffers=2 sync=false")
     if blank or os.environ.get("SURFACE_CAMERA_TEST"):
@@ -85,6 +85,13 @@ def capture(w, h, fps, kbps, blank=False):
     pipeline.add(src)
     src.link(pipeline.get_by_name("size"))
     sink, bus = pipeline.get_by_name("sink"), pipeline.get_bus()
+    settle = ui.Settle(1.5)      # 剛啟動時忽明忽暗的畫面不傳出去；主電腦在等，所以不能等太久
+
+    def skip(pad, info):
+        buf = info.get_buffer()  # I420：前面 w × h 個位元組是亮度
+        return Gst.PadProbeReturn.REMOVE if settle.ready(buf.extract_dup(0, w * h), time.monotonic()) else Gst.PadProbeReturn.DROP
+    if not blank:
+        pipeline.get_by_name("encoder").get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, skip)
     pipeline.set_state(Gst.State.PLAYING)
     last = time.monotonic()
     out = sys.stdout.buffer
