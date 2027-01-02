@@ -26,6 +26,12 @@ moonlight() {
   return $rc
 }
 running() { pgrep -x moonlight >/dev/null; }
+# 這一下電源鍵是用來亮屏的：按下時螢幕還黑著，放開時才執行到這裡
+waking() {
+  if [ -e "$RUN/surface-screen-off" ]; then surface-brightness on || true; return 0; fi
+  woke=$(date -r "$RUN/surface-woke" +%s%3N 2>/dev/null) || return 1
+  [ $(($(date +%s%3N) - woke)) -lt 1500 ]
+}
 opened() { pid=$(cat "$RUN/surface-$1" 2>/dev/null) && kill -0 "$pid" 2>/dev/null; }   # browser 或 terminal
 stop() {
   rm -f "$BACK"
@@ -40,9 +46,13 @@ host() {
 }
 
 case "${1:-}" in
-  # 電源鍵：串流 → Moonlight → 主畫面 → 主畫面第一頁。瀏覽器或終端機開著時是關閉它
+  # 電源鍵：串流 → Moonlight → 主畫面 → 主畫面第一頁 → 熄屏。瀏覽器或終端機開著時是關閉它
   back)
-    if opened browser; then
+    if waking; then
+      :
+    elif [ -e "$LOCKED" ] && ! running; then   # 輸入 PIN 的畫面在最上面，不要關掉後面的瀏覽器
+      pkill -USR1 -x surface-ui || true
+    elif opened browser; then
       surface-browser close
     elif opened terminal; then
       surface-terminal close

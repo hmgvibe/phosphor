@@ -4,8 +4,9 @@
 # 每次調整都存進設定，開機時由 restore 套用；更新系統、強制關機或熄屏時關機都不會丟失。
 set -eu
 OFF="${XDG_RUNTIME_DIR:-/tmp}/surface-screen-off"  # 存在：目前熄屏中
+WOKE="${XDG_RUNTIME_DIR:-/tmp}/surface-woke"        # 修改時間：上次亮屏的時候
 SAVE="${XDG_CONFIG_HOME:-$HOME/.config}/surface-display/brightness"   # 內容：亮度 最大值
-on() { [ -e "$OFF" ] || return 0; brightnessctl -q -c backlight -r >/dev/null; rm -f "$OFF"; }
+on() { [ -e "$OFF" ] || return 0; brightnessctl -q -c backlight -r >/dev/null; : > "$WOKE"; rm -f "$OFF"; }
 case "${1:-}" in
   up) step=5%+ ;;
   down) step=5%- ;;

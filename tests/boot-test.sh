@@ -98,13 +98,17 @@ for cmd, wait in ((f"screendump {sys.argv[2]}/first.ppm", 2), (f"screendump {sys
     s.sendall((cmd + "\n").encode()); time.sleep(wait)
 EOF
 # 等第二段測完；看到 AUTO-KEY 就按一個鍵，模擬有人碰了一下
-key=; enter=; toast=; menu=; tall=
-for i in $(seq 1 180); do
+key=; enter=; toast=; menu=; tall=; power=0
+for i in $(seq 1 220); do
   sleep 2
   if [ "$i" -gt 60 ] && ! grep -q AUTO-BEGIN "$OUT/serial.txt"; then echo "第二段測試沒有開始"; break; fi
   if [ -z "$key" ] && grep -q AUTO-KEY "$OUT/serial.txt"; then
     key=1
     python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5); s.sendall(b"sendkey shift\n"); time.sleep(1)' "$W/mon" || true
+  fi
+  if [ "$power" -lt "$(grep -c AUTO-POWER "$OUT/serial.txt" || true)" ]; then
+    power=$((power + 1))
+    python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5); s.sendall(b"system_powerdown\n"); time.sleep(1)' "$W/mon" || true
   fi
   if [ -z "$enter" ] && grep -q AUTO-ENTER "$OUT/serial.txt"; then
     enter=1
@@ -177,7 +181,7 @@ if [ "$codec,$cw,$ch" != h264,1920,1080 ] || [ "${frames:-0}" -lt 60 ] || [ -s "
   echo "沒有通過：從外面接收鏡頭畫面" >&2; bad=1
 fi
 grep -q "rtsp://.*:8554/camera" "$W/onvif.xml" || { echo "沒有通過：ONVIF 影像位址" >&2; bad=1; }
-for t in find find_name connect offline close blank wake blank2 resume; do check "auto_$t=ok"; done
+for t in find find_name connect offline close blank wake blank2 resume power_off power_stays power_on power_stays_on; do check "auto_$t=ok"; done
 for t in battery charging brightness brightness_gone; do check "toast_$t=ok"; done
 check 'brightness_saved=ok'
 check 'portrait_on=ok'

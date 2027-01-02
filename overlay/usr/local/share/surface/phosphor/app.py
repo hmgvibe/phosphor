@@ -80,8 +80,8 @@ class App(Home, Network, System, Storage, Camera, SelfCheck, Link, Floats, Vault
             self.background(lambda: core.run(["systemctl", "--user", "start", "surface-camera-share.service"]), lambda _: None)
         GLib.timeout_add_seconds(1, self.tick)
         GLib.timeout_add_seconds(15, self.poll)
-        # 電源鍵在子頁面時回到第一頁（surface-session back 送來的）
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: (self.installing or self.home(), True)[1])
+        # 電源鍵在子頁面時回到第一頁，在第一頁時熄屏（surface-session back 送來的）
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: (self.power_key(), True)[1])
         # 音量鍵調過亮度（surface-brightness 送來的）
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, lambda: (self.show_brightness(), True)[1])
         self.check_battery()

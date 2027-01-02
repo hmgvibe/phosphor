@@ -60,6 +60,14 @@ echo "$RUNPID" > "$T/run/surface-terminal"
 : > "$T/log"; XDG_RUNTIME_DIR=$T/run back; expect "終端機開著時關閉終端機" "terminal close"
 kill "$RUNPID"; wait "$RUNPID" 2>/dev/null || true
 
+# 熄屏時按電源鍵只是亮屏，不能順便返回；鎖著時不能關掉後面的瀏覽器
+touch "$T/surface-woke"; : > "$T/log"; back; expect "剛亮屏的那一下不算返回" ""
+touch -d '-5 seconds' "$T/surface-woke"; back; expect "亮屏一陣子後恢復正常" "front"
+sleep 60 & RUNPID=$!
+echo "$RUNPID" > "$T/run/surface-browser"; touch "$T/run/surface-locked"
+: > "$T/log"; XDG_RUNTIME_DIR=$T/run back; expect "鎖著時不關閉瀏覽器" ""
+rm "$T/run/surface-locked"; kill "$RUNPID"; wait "$RUNPID" 2>/dev/null || true
+
 [ -e "$T/surface-manual" ] || { echo "失敗：按電源鍵離開要留下記號"; exit 1; }
 rm "$T/surface-manual"; : > "$T/log"; bash "$S" stream wifi & expect "再開始串流" "start-cli 1824x1216"
 bash "$S" stop; SKIP=^front$; expect "程式收掉串流時不會打開 Moonlight" "start-cli 1824x1216,term"

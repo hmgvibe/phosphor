@@ -784,6 +784,17 @@ def save_report(home=None, when=None):
     return True, f"已存到「{name}」：{title}"
 
 
+def sleep_now():
+    """讓 swayidle 馬上當成沒有人在操作（平常要等 5 秒），之後一碰就會亮屏。沒有成功就不能熄屏，否則會叫不醒。"""
+    time.sleep(.2)      # 等按電源鍵這個操作處理完
+    run(["pkill", "-USR1", "-x", "swayidle"])
+    for _ in range(15):
+        if os.path.exists(IDLE_FILE):
+            return True
+        time.sleep(.1)
+    return False
+
+
 class Auto:
     """決定何時自動連線、熄屏和喚醒。只做判斷，不碰畫面，所以能直接測試。時間單位是秒。"""
     BLANK_AFTER = 600   # 沒有串流也沒有操作多久後熄屏
@@ -833,6 +844,10 @@ class Auto:
             self.blank = True
             return "blank"
         return None
+
+    def rest(self):
+        """使用者自己按電源鍵熄屏。主電腦重新上線或有人碰螢幕以前，不要自動連線而亮起來。"""
+        self.blank = self.hold = True
 
     def started(self):
         """使用者自己按了連線。"""

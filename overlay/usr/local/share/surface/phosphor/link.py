@@ -52,24 +52,10 @@ class Link:
         free = not self.camera and idle >= (5 if self.live and not self.popup else 60)  # 在其他頁面或彈窗操作時不要打斷
         action = self.auto.step(time.monotonic(), online, idle, self.mode(),
                                 core.read_line(core.AUTO_FILE) != "off", free)
-        if self.mode() == "browser" and action:   # 瀏覽器開著：只關背光，不關閉它；播影片時不會走到這裡
-            on = "off" if action == "blank" else "on"
-            if action == "blank":
-                self.lock()
-                if self.locked:      # 用鎖定畫面蓋住；解鎖後再回到原本的地方
-                    self.home()
-                    self.background(lambda: core.run(["swaymsg", "-q", "workspace number 1"]), lambda _: None)
-            self.background(lambda: core.run(["surface-brightness", on]), lambda _: None)
-        elif action == "blank":
-            if self.busy:
-                self.lost = True
-                self.background(lambda: core.run(["surface-session", "stop"]), lambda _: None)
-            self.lock()
-            self.live = None
-            self.stop_camera()
-            self.trail = []
-            self.root(box())  # 全黑而且沒有按鈕，喚醒時不會誤觸
-            self.background(lambda: core.run(["surface-brightness", "off"]), lambda _: None)
+        if action == "blank":
+            self.darken()
+        elif self.mode() == "browser" and action:
+            self.background(lambda: core.run(["surface-brightness", "on"]), lambda _: None)
         elif action == "try":
             self.dark = True
             self.session("stream", core.read_quality(), auto=True)
@@ -82,6 +68,41 @@ class Link:
             else:
                 self.decide(online)  # 喚醒後主電腦在線就直接連線
         self.show_host()
+
+    def darken(self):
+        """熄屏。"""
+        if self.mode() == "browser":   # 瀏覽器開著：只關背光，不關閉它；播影片時不會走到這裡
+            self.lock()
+            if self.locked:      # 用鎖定畫面蓋住；解鎖後再回到原本的地方
+                self.home()
+                self.background(lambda: core.run(["swaymsg", "-q", "workspace number 1"]), lambda _: None)
+        else:
+            if self.busy:
+                self.lost = True
+                self.background(lambda: core.run(["surface-session", "stop"]), lambda _: None)
+            self.lock()
+            self.live = None
+            self.stop_camera()
+            self.trail = []
+            self.root(box())  # 全黑而且沒有按鈕，喚醒時不會誤觸
+        self.background(lambda: core.run(["surface-brightness", "off"]), lambda _: None)
+
+    def power_key(self):
+        """在主畫面或輸入 PIN 的畫面熄屏；在其他頁面或彈窗先回到主畫面。"""
+        def resting():
+            return not self.popup and not self.auto.blank and (
+                self.live and not self.busy or self.trail[-1:] == ["鎖定"] and self.mode() in (None, "browser"))
+        if self.installing or self.auto.blank:   # 熄屏時按鍵，由 tick 亮屏
+            return
+        if not resting():
+            self.home()
+            return
+
+        def done(ready):
+            if ready and resting():
+                self.auto.rest()
+                self.darken()
+        self.background(core.sleep_now, done)
 
     def show_host(self):
         if self.live and "dot" in self.live and self.auto.since is not None:

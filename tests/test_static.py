@@ -1355,6 +1355,51 @@ class Layout(unittest.TestCase):
                 fake.app.set_tall(False)
                 self.assertEqual(clean(self.preview.draw(fake.win.get_child())), clean(across))
 
+    def test_power_key(self):
+        """主畫面和輸入 PIN 的畫面：熄屏；其他頁面和彈窗：先回主畫面；熄屏後自己不會亮，碰了才亮。"""
+        fake = self.fake()
+        core, app, idle = fake.core, fake.app, []
+        core.sleep_now = lambda: not idle.append(1)
+        app.idle = lambda: 9
+        dark = lambda: [r[1] for r in fake.ran if r[0] == "surface-brightness"]
+        for name in ("菜單", "電源", "檔案"):
+            fake.open(name)
+            app.power_key()
+            fake.flush()
+            self.assertTrue(app.live and not app.popup, name)
+            self.assertEqual(dark(), [], name)
+        app.busy, app.kind = 1, "stream"       # 正在連線
+        app.power_key()
+        fake.flush()
+        self.assertEqual(dark(), [])
+        app.busy = 0
+        app.power_key()
+        fake.flush()
+        self.assertEqual((dark(), app.live, app.auto.blank), (["off"], None, True))
+        app.power_key()                         # 喚醒時的那一下不會又熄屏
+        for _ in range(3):
+            app.decide(True)                    # 主電腦一直在線，也不能自己亮起來
+            fake.flush()
+        self.assertEqual(dark(), ["off"])
+        app.idle = lambda: 0
+        app.auto.step(0, False, 9, None, True, True)
+        core.write_line(core.AUTO_FILE, "off")
+        app.decide(True)
+        fake.flush()
+        self.assertEqual(dark()[1:2], ["on"])
+        self.assertTrue(app.live or app.trail[-1:] == ["鎖定"])
+        core.sleep_now = lambda: False          # 沒有把握叫得醒就不熄屏
+        fake.ran.clear()
+        fake.open("鎖定")
+        app.auto.blank = False
+        app.power_key()
+        fake.flush()
+        self.assertEqual(dark(), [])
+        core.sleep_now = lambda: True
+        app.power_key()
+        fake.flush()
+        self.assertEqual(dark(), ["off"])
+
     def test_quality_width(self):
         """換畫質時只有說明會變，不能撐開面板：要放得進直放時的半邊（744），而且可以縮短。"""
         for tall in (False, True):

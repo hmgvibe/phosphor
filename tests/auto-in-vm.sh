@@ -118,6 +118,16 @@ sleep 4; as env SWAYSOCK="$SOCK" surface-session stop
 turned portrait_kept 90
 rm -f $C/portrait; as env SWAYSOCK="$SOCK" surface-rotate
 turned portrait_off normal
+# 主畫面按電源鍵熄屏，再按一下亮屏；熄屏時間改回 10 分鐘，才知道是電源鍵造成的。boot-test.sh 看到 AUTO-POWER 就按電源鍵
+as surface-brightness on
+sed 's|^POWER = .*|POWER = "/var/tmp/fake/power"|' $F/original > $F/core.py
+pkill -x surface-ui; sleep 12; : > $F/log
+echo AUTO-POWER1
+want power_off "screen-off" 15
+sleep 6; want power_stays "screen-off" 1   # 放開按鍵後不能自己亮回來
+echo AUTO-POWER2
+want power_on "screen-off,screen-on" 15
+sleep 4; want power_stays_on "screen-off,screen-on" 1
 umount /opt/moonlight/AppRun
 as env SWAYSOCK="$SOCK" DISPLAY=:0 surface-session open > /dev/null 2>&1 &
 i=0; while [ $i -lt 40 ]; do
