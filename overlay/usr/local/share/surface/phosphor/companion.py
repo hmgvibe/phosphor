@@ -74,6 +74,8 @@ class Companion:
             self.duo["shot"]("已截圖" if body.get("ok") else "截圖")
         if kind in ("up", "down", "apps") and self.duo["open"]:
             self.mate_sheet()
+        if kind in ("up", "down") and self.duo["face"] == "idle":       # 重新連上後要再要一次用量
+            self.mate_show()
         self.mate_look_up()
         self.mate_update()
 
@@ -127,8 +129,8 @@ class Companion:
         return {"game": self.mate.run, "report": self.mate.book.report}.get(self.mate_face())
 
     def mate_mode(self):
-        """給自動熄屏判斷：主電腦連著就一直亮著，沒連上就和平常一樣，10 分鐘沒碰才熄屏。"""
-        return None if not self.mated or not self.mate else "mate" if self.mate.online else "apart"
+        """給自動熄屏判斷：畫面開著而且主電腦連著就一直亮著；其他時候（沒連上、熄屏中、要先輸入 PIN）和平常一樣。"""
+        return None if not self.mated or not self.mate else "mate" if self.mate.online and self.duo else "apart"
 
     def mate_build(self, *_):
         """整個畫面：上面一列狀態、中間的內容、下面的切換鍵和啟動台。轉向時重建。"""
@@ -209,17 +211,22 @@ class Companion:
 
         def begin(_, x, y):
             w, state["where"] = page.pick(x, y, Gtk.PickFlags.DEFAULT), "page"
-            typing = False
+            typing, state["blur"] = False, bool(self.duo and self.duo["typing"])
             while w:
                 typing = typing or isinstance(w, (Gtk.Text, Gtk.TextView))
+                if w.has_css_class("keep"):
+                    state["blur"] = False
                 for name in ("still", "scrolls", "sheet"):
                     if w.has_css_class(name):
                         state["where"] = name if state["where"] in ("page", "sheet") else state["where"]
                 w = w.get_parent()
             if typing:
-                state["where"] = "still"
-            elif self.duo and self.duo["typing"]:
-                self.win.set_focus(None)            # 點輸入欄位以外的地方就收起鍵盤
+                state["where"], state["blur"] = "still", False
+
+        def end(*_):
+            """點輸入欄位以外的地方就收起鍵盤。等手指放開才收：版面會移動，太早收的話按鈕就不在手指下面了。"""
+            if state.pop("blur", False):
+                GLib.idle_add(lambda: (self.duo and self.duo["typing"] and self.win.set_focus(None), False)[1])
 
         def move(g, dx, dy):
             if state.get("where") in (None, "still") or max(abs(dx), abs(dy)) < SWIPE:
@@ -232,6 +239,7 @@ class Companion:
             self.mate_swipe(dx if flat else 0, 0 if flat else dy, where)
         drag.connect("drag-begin", begin)
         drag.connect("drag-update", move)
+        drag.connect("drag-end", end)
         page.add_controller(drag)
 
     def mate_swipe(self, dx, dy, where="page"):

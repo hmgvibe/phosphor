@@ -21,13 +21,15 @@ public sealed class Hub : IDisposable
         games = new(store);
         keeper = new(store, name, Handle, port);
         media = new(keeper.Send);
-        launcher = new(store.LaunchFolder, () => { if (keeper.Connected) keeper.Send(launcher!.Message()); });
+        launcher = new(store.LaunchFolder, () => { if (keeper.Connected) keeper.Send(launcher!.Message()); AppsChanged?.Invoke(); });
         keeper.Changed += OnLink;
         keeper.Rejected += () => Changed?.Invoke();
     }
 
     /// <summary>狀態有變，選單要更新。</summary>
     public event Action? Changed;
+    /// <summary>啟動台的資料夾有變。</summary>
+    public event Action? AppsChanged;
     public bool Connected => keeper.Connected;
     public Game? Game => games.Now;
     public string? Front => games.Front;

@@ -176,7 +176,7 @@ public sealed class Keeper(Store store, string name, Func<JsonObject, Cancellati
         {
             if (store.Paired)
                 try { await Session(stop); }
-                catch (Exception e) when (e is SocketException or IOException or AuthenticationException or LinkException or OperationCanceledException or ObjectDisposedException) { }
+                catch (Exception) { }      // 不論什麼錯都等一下再試，不能讓背景工作默默停掉
             try { await Task.Delay(Wait, stop); } catch (OperationCanceledException) { }
         }
     }
@@ -199,9 +199,9 @@ public sealed class Keeper(Store store, string name, Func<JsonObject, Cancellati
         using var life = CancellationTokenSource.CreateLinkedTokenSource(stop);
         var mine = Channel.CreateBounded<JsonObject>(new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropOldest });
         (current, queue) = (life, mine);
-        Changed?.Invoke(true);
         try
         {
+            Changed?.Invoke(true);
             var tasks = new[] { Write(wire, mine, life.Token), Read(wire, life.Token) };
             await await Task.WhenAny(tasks);
         }

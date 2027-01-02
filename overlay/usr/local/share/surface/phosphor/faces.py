@@ -103,6 +103,8 @@ class Faces:
             if lift:
                 duo["foot"].set_visible(False)
                 duo["column"].set_margin_bottom(TYPING + 24)
+                if duo["face"] == "game" and not self.tall:      # 卡片原本比剩下的空間高，不縮的話上面會超出螢幕
+                    duo["card-box"].set_size_request(WIDE, 720)
             if not self.keyboard:
                 try:
                     self.keyboard = subprocess.Popen(["surface-keyboard"])
@@ -115,6 +117,8 @@ class Faces:
                 duo["typing"] = False
                 duo["foot"].set_visible(True)
                 duo["column"].set_margin_bottom(96)
+                if duo["face"] == "game" and not self.tall:
+                    duo["card-box"].set_size_request(WIDE, 1280)
                 self.mate.book.save()
         focus.connect("enter", enter)
         focus.connect("leave", leave)
@@ -234,7 +238,7 @@ class Faces:
         entry.connect("activate", add)
         line = box(False, gap=24)
         line.append(css(self.mate_typing(entry), "slot"))
-        line.append(sign("plus", 60, add, "加入", "round", "raised", thick=2.2))
+        line.append(sign("plus", 60, add, "加入", "round", "raised", "keep", thick=2.2))
         w.append(css(Gtk.ScrolledWindow(child=rows, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER), "scrolls"))
         w.append(line)
         return w
@@ -390,7 +394,8 @@ class Faces:
                     def calm():
                         if self.duo is duo and duo["sure"] == main[:2]:
                             duo["sure"] = None
-                            show()
+                            if (duo["face"], duo["card"]) == ("clock", "days"):      # 可能已經換到別的畫面
+                                duo["card-show"]()
                         return False
                     GLib.timeout_add(4000, calm)
                 show()
@@ -563,7 +568,7 @@ class Faces:
         card.set_valign(Gtk.Align.END)
         card.set_margin_end(SIDE_GAP)
         card.set_margin_start(SIDE_GAP if tall else 0)
-        duo["under"] = [beat]
+        duo["under"], duo["card-box"] = [beat], card
         w = Gtk.Overlay(child=box(vexpand=True))
         for x in (area, block, card):
             w.add_overlay(x)
@@ -1036,7 +1041,7 @@ class Faces:
             still.add_overlay(Gtk.Picture(paintable=texture, content_fit=Gtk.ContentFit.COVER))
         still.set_halign(Gtk.Align.START)
         side, names = box(gap=64, hexpand=True), box(gap=24, vexpand=not tall)
-        title, site = sized("", 96 if tall else 80, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=3, ellipsize=Pango.EllipsizeMode.END), label("", "dim", xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        title, site = sized("", 96 if tall else 80, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=2 if tall else 3, ellipsize=Pango.EllipsizeMode.END), label("", "dim", xalign=0, ellipsize=Pango.EllipsizeMode.END)
         names.append(title)
         names.append(site)
         skip, play = (288, 368) if tall else (224, 272)

@@ -52,7 +52,7 @@ try:
     pairing = subprocess.Popen([str(EXE), "pair", "127.0.0.1", str(surface.port), str(tmp / "pc")], stdout=subprocess.DEVNULL)
     listen(20, lambda: "paired" in seen)
     pairing.wait(10)
-    app = subprocess.Popen([sys.argv[1], "--data", str(tmp / "pc")])
+    app = subprocess.Popen([sys.argv[1], "--quiet", "--data", str(tmp / "pc")])
     listen(20, lambda: mate.online and {"apps", "game", "audio", "media"} <= seen)
     print("連上：", mate.name == "測試主電腦", "，啟動台", [a["name"] for a in mate.apps], "，音量", mate.audio.get("volume"), "，媒體", bool(mate.media), "，遊戲", bool(mate.run))
     surface.send("watch", to=1)

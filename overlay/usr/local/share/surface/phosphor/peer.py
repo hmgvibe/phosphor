@@ -112,7 +112,7 @@ class Peer:
         self.saved = os.path.join(folder, "link.json")
         self.lock = threading.Lock()
         self.server = self.current = self.pairing = self.names = None
-        self.strangers = 0
+        self.strangers = []      # 還沒證明身分的連線，各自的位址
 
     # 開和關
     def start(self):
@@ -211,13 +211,13 @@ class Peer:
                 raw, peer = server.accept()
             except OSError:
                 return
-            if not ipaddress.ip_address(peer[0]).is_private or self.strangers >= 4:
+            if not ipaddress.ip_address(peer[0]).is_private or len(self.strangers) >= 4 or self.strangers.count(peer[0]) >= 2:      # 同一台不能把名額占滿
                 raw.close()
                 continue
-            self.strangers += 1
-            threading.Thread(target=self.serve, args=(raw, context), daemon=True).start()
+            self.strangers.append(peer[0])
+            threading.Thread(target=self.serve, args=(raw, context, peer[0]), daemon=True).start()
 
-    def serve(self, raw, context):
+    def serve(self, raw, context, address):
         lines, stranger = None, True
         try:
             raw.settimeout(8)       # 還沒證明身分以前不等太久
@@ -231,13 +231,14 @@ class Peer:
                     lines.send({"error": "unpaired"})
                     return
                 lines.send({"ok": True})
-                self.strangers, stranger = self.strangers - 1, False
+                stranger = False
+                self.strangers.remove(address)
                 self.talk(lines, known["name"])
         except (OSError, Ended, ValueError):
             pass
         finally:
             if stranger:
-                self.strangers -= 1
+                self.strangers.remove(address)
             lines.close() if lines else raw.close()
 
     def talk(self, lines, name):
@@ -246,14 +247,19 @@ class Peer:
         if old:
             old.close()
         self.notify("up", {"name": name})
+        said = time.monotonic()
         try:
             while True:
                 message = lines.read(SILENCE)
                 if message is None:
                     raise Ended("太久沒有消息")
-                if message.get("t") == "beat":
+                # 資料一直來的時候主電腦不會送 beat，所以也要主動回，否則它 20 秒沒有消息就當作斷線
+                if message.get("t") == "beat" or time.monotonic() - said >= 5:
+                    said = time.monotonic()
                     lines.send({"do": "beat"})
-                elif isinstance(message.get("t"), str):
+                if message.get("t") == "beat":
+                    continue
+                if isinstance(message.get("t"), str):
                     self.notify(message["t"], message)
         finally:
             with self.lock:

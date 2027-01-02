@@ -142,7 +142,7 @@ button.save { min-height: 136px; min-width: 200px; border-radius: 68px; font-siz
 .code { font-size: 88px; letter-spacing: 10px; min-height: 220px; border-radius: 36px; background: @panel; color: @ink; }
 
 progressbar trough { min-height: 24px; border-radius: 12px; background: @control; border: none; }
-progressbar progress { min-height: 24px; border-radius: 12px; background: @accent; border: none; }
+progressbar progress { margin: 0; min-height: 24px; border-radius: 12px; background: @accent; border: none; }
 
 /* 主畫面上方的提示、浮在串流上的提示、彈窗 */
 button.chip { min-height: 112px; padding: 0 24px; border-radius: 56px; background: transparent; color: @dim; }
@@ -186,7 +186,8 @@ button.tab.on { background: #303a45; color: @ink; }
 .tab .left { color: @ink; }
 button.line { min-height: 146px; padding: 0 8px; border-radius: 0; border-bottom: 2px solid @line; font-size: 56px; background: transparent; }
 button.line:active { transform: none; background: @line; }
-button.line.done { color: @dim; text-decoration: line-through; }
+button.line.done { color: @dim; }
+button.line.done label { text-decoration: line-through; }
 button.quiet { background: transparent; color: @dim; font-size: 44px; }
 .check { min-width: 64px; min-height: 64px; border-radius: 40px; border: 5px solid #8a97a5; color: transparent; }
 .done .check { background: @accent; border-color: @accent; color: #ffffff; }

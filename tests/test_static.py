@@ -1992,6 +1992,55 @@ class Together(_Pages, unittest.TestCase):
         fake.app.win.click("連線")
         self.assertEqual((core.companion(), app.kind, app.mated), (False, "stream", False))
 
+    def test_wake(self):
+        """在陪伴模式裡熄屏後，主電腦連上也要碰得亮；停在輸入 PIN 的畫面時照常熄屏。"""
+        for pin in (False, True):
+            fake, app, _ = self.start(online=False)
+            core, now = fake.core, [0]
+            core.time.monotonic = lambda: now[0]
+            sys.modules["phosphor.link"].time = core.time
+            app.lock = lambda: setattr(app, "locked", pin)
+            touched = [0]
+            app.idle = lambda: now[0] - touched[0]
+
+            def wait(seconds):
+                for _ in range(int(seconds / 5)):
+                    now[0] += 5
+                    app.decide(False)
+                    fake.flush()
+            wait(620)
+            self.assertTrue(app.auto.blank)
+            app.auto.hold = True                     # 之前自己離開過串流或瀏覽器
+            fake.hear("up", name="MAIN-PC")
+            wait(20)
+            self.assertTrue(app.auto.blank)
+            touched[0] = now[0] + 5
+            wait(5)
+            self.assertFalse(app.auto.blank)
+            self.assertEqual((bool(app.duo), app.trail[-1:] == ["鎖定"]), (not pin, pin))
+            if pin:
+                wait(620)
+                self.assertTrue(app.auto.blank)
+
+    def test_reconnect_idle(self):
+        """還沒有玩過的畫面：主電腦後來才連上，也要開始顯示用量。"""
+        fake, app, duo = self.start(online=False, pick="game")
+        self.assertEqual(duo["face"], "idle")
+        fake.hear("up", name="MAIN-PC")
+        self.assertEqual(self.sent[-1], {"do": "watch", "to": 1})
+        self.shows(fake, "顯示卡")
+
+    def test_delete_then_leave(self):
+        """按了刪除又換到音樂：4 秒後取消確認，不能弄壞音樂的畫面。"""
+        fake, app, duo = self.start(card="days")
+        next(w for w in fake.win.walk() if w.k.get("tooltip_text") == "刪除").emit("clicked")
+        calm = [f for f in fake.gtk.timers.values() if f[0] == 4000][-1]
+        fake.hear("media", title="歌", artist="人", album="", kind="music", playing=True, length=100, at=0, seek=True, previous=True, next=True, cover=None, tone="#5b8f7b")
+        self.assertEqual(duo["face"], "music")
+        beat = list(duo["beat"])
+        calm[1](*calm[2])
+        self.assertEqual((duo["beat"], duo["sure"]), (beat, None))
+
     def test_lock(self):
         """熄屏後要輸入 PIN 的話，解鎖後回到陪伴模式，解鎖前看不到內容。"""
         fake, app, _ = self.start()

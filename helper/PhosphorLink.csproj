@@ -29,5 +29,6 @@
   <ItemGroup>
     <Compile Include="src/*.cs" />
     <EmbeddedResource Include="phosphor.ico" LogicalName="phosphor.ico" />
+    <EmbeddedResource Include="../overlay/usr/local/share/surface/logo.png" LogicalName="logo.png" />
   </ItemGroup>
 </Project>

@@ -1,5 +1,6 @@
 """陪伴模式的資料：待辦、計時器、倒數日、便箋、這一場遊戲、正在播放的內容和歌詞。不碰畫面，所以能單獨測試。"""
 import datetime
+import http.client
 import json
 import os
 import re
@@ -278,7 +279,7 @@ def find_lyrics(title, artist, length, fetch=None):
     fetch = fetch or get
     try:
         found = fetch("search", track_name=title, artist_name=artist)
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return []
     # 同名的版本很多，挑長度最接近的；差太多的時間對不上，寧可不要
     good = [x for x in found if isinstance(x, dict) and x.get("syncedLyrics") and abs((x.get("duration") or 0) - length) <= 4] if isinstance(found, list) else []

@@ -27,13 +27,50 @@ static int Window(string folder)
         Application.SetCompatibleTextRenderingDefault(false);
         SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
         var temp = Directory.CreateTempSubdirectory("phosphor-window-").FullName;
-        using var w = new PairWindow(new Store(temp)) { StartPosition = FormStartPosition.Manual, Location = new(-9000, -9000), ShowInTaskbar = false };
+        var store = new Store(temp);
+        store.Pair("surface-display.local", "192.168.0.52", new string('a', 64), new string('b', 64));
+        using var launcher = new Launcher(store.LaunchFolder, () => { });
+        foreach (var name in new[] { "notepad", "mspaint", "calc", "explorer" })
+            File.WriteAllText(Path.Combine(store.LaunchFolder, name + ".url"), $"[InternetShortcut]\r\nURL=https://example.com\r\nIconFile={Environment.SystemDirectory}\\{name}.exe\r\nIconIndex=0\r\n");
+        var view = new Seen(true, true, null, null, null, false, false, true);
+        using var w = new Phosphor.Window(store, () => view, launcher.Message)
+            { Do = _ => { }, MarkGame = (_, _) => { }, Startup = _ => { }, AllowFrames = () => Task.FromResult<bool?>(true), Paired = () => { }, StartPosition = FormStartPosition.Manual, Location = new(-9000, -9000), ShowInTaskbar = false };
         w.Show();
-        Draw("start");
-        typeof(PairWindow).GetMethod("Compare", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(w, ["948379"]);
-        Draw("code");
+        Draw("home");
+        view = new(true, true, "範例遊戲", "example", "C:\\x.exe", true, true, true);
+        w.Fresh();
+        Draw("game");
+        view = new(true, false, null, null, null, false, false, false);
+        w.Fresh();
+        Draw("waiting");
+        Press("重新配對");
+        Draw("pair");
+        Press("取消");
+        Press("解除配對");
+        Press("取消");
+        Press("重新配對");
+        Call("Compare", "948379");
+        Draw("compare");
+        Call("AskFrames");
+        Draw("frames");
+        Call("AskForget");
+        Draw("forget");
         w.Close();
         Directory.Delete(temp, true);
+
+        // 真的按下去：換頁時按鈕會被移除，不能出錯
+        void Press(string text)
+        {
+            var all = new Stack<Control>([w]);
+            while (all.TryPop(out var c))
+            {
+                if (c is Button b && b.Text == text) { b.PerformClick(); Application.DoEvents(); return; }
+                foreach (Control k in c.Controls) all.Push(k);
+            }
+            throw new InvalidOperationException("找不到按鈕：" + text);
+        }
+
+        void Call(string name, params object[] with) => typeof(Phosphor.Window).GetMethod(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(w, with);
 
         void Draw(string name)
         {

@@ -28,7 +28,7 @@ public sealed class Launcher : IDisposable
             Directory.CreateDirectory(folder);
             Seed();
         }
-        settle = new(_ => changed());
+        settle = new(_ => { try { changed(); } catch (Exception) { } });      // 計時器裡的錯誤會讓整個程式結束
         watcher = new(folder) { NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite };
         foreach (var hook in new Action<FileSystemEventHandler>[] { h => watcher.Changed += h, h => watcher.Created += h, h => watcher.Deleted += h })
             hook((_, _) => settle.Change(600, Timeout.Infinite));
@@ -52,7 +52,7 @@ public sealed class Launcher : IDisposable
             return [.. Directory.EnumerateFiles(folder).Where(f => Kinds.Contains(Path.GetExtension(f).ToLowerInvariant()))
                 .Concat(Directory.EnumerateDirectories(folder)).OrderBy(f => Path.GetFileName(f), StringComparer.CurrentCultureIgnoreCase).Take(Most)];
         }
-        catch (IOException) { return []; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
     }
 
     /// <summary>檔名前面的數字只用來排序，不顯示：「1 音樂」會是「音樂」。</summary>

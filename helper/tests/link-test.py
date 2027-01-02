@@ -130,7 +130,7 @@ try:
         except OSError:
             pass
     time.sleep(.3)
-    assert surface.strangers == 0, surface.strangers
+    assert not surface.strangers, surface.strangers
     step("沒有配對的連線全部拒絕")
 
     run = helper("run", PORT, str(tmp / "pc"), "40")
@@ -146,9 +146,11 @@ try:
     assert wait("done")["ok"] is False
     step("只能打開清單裡的程式")
     began = time.monotonic()
-    while time.monotonic() - began < 8:
+    line = surface.current
+    while time.monotonic() - began < 24:        # 要比助手的 20 秒時限長：資料一直來的時候也不能斷線
         time.sleep(.5)
-    assert surface.current, "閒置時斷線了"
+        assert surface.current is line, f"{time.monotonic() - began:.0f} 秒後斷線了"
+    step("持續傳用量時連線也保持著")
     surface.send("watch", to=0)
     time.sleep(7)
     assert surface.current, "沒有資料時斷線了"

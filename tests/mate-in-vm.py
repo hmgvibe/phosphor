@@ -171,12 +171,33 @@ def steps(f):
     test("typing", app.duo["typing"] and shown and bottom < app.win.get_height() - 786, bool(shown), round(bottom))
     say("SHOT typing")
     yield 1.5
+    # 打好字按加號：要真的加進去，而且鍵盤留著
+    entry.set_text("測試待辦")
+    yield .5
+    plus = f.find(lambda w: isinstance(w, Gtk.Button) and w.get_tooltip_text() == "加入")
+    x, y, right, bottom = f.bounds(plus)
+    finger((x + right) / 2, (y + bottom) / 2)
+    yield 2
+    test("add", app.mate.book.todos[-1][0] == "測試待辦" and app.duo["typing"])
     finger(500, 300)
     yield 2
     test("typing_done", not app.duo["typing"] and abs(f.bounds(app.duo["foot"])[3] - 1728) < 2)
     finger(1200, 500, 600, 500)
     yield 2
     test("swipe_page", app.duo["pick"] == "game", app.duo["pick"])
+
+    # 遊戲筆記：打字時第一行要看得到
+    f.fresh()
+    fakeapp.companion("game")(f)
+    yield 1
+    pad = lambda: f.bounds(f.find(lambda w: isinstance(w, Gtk.TextView)))
+    x, y, right, bottom = pad()
+    finger((x + right) / 2, y + 100)
+    yield 4
+    x, y, right, bottom = pad()
+    test("note_typing", app.duo["typing"] and y > 0 and y + 100 < app.win.get_height() - 786, round(y), round(bottom))
+    say("SHOT note")
+    yield 1.5
 
     # 從主畫面進入：選「陪伴」再按「連線」，面板的其他東西不能移動
     f.fresh()
@@ -198,6 +219,7 @@ def steps(f):
 
     # 和外面的假主電腦配對、連線
     f.fresh()
+    app.mate_page()
     app.mate_pair()
     say("PAIR")
     code = None
