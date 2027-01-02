@@ -86,14 +86,14 @@ for _ in $(seq 1 90); do
   kill -0 "$QPID" 2>/dev/null || break
 done
 # 主畫面 → Enter 進入「設定主電腦」→ 返回主畫面 → 設定頁 → Wi-Fi 頁 → 返回設定頁 → 返回主畫面 → 打開電源彈窗，各截一張
-# 主按鈕往回數，前面依序是電源、設定
+# 主按鈕往回數，前面依序是電源、設定。Wi-Fi 頁沒有網路時，空的清單本身會先得到焦點（GTK 的預設），所以要多按一次才到返回
 python3 - "$W/mon" "$W" <<'EOF' || true
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5)
 for cmd, wait in ((f"screendump {sys.argv[2]}/first.ppm", 2), (f"screendump {sys.argv[2]}/home.ppm", 3), ("sendkey ret", 3), (f"screendump {sys.argv[2]}/host.ppm", 3),
                   ("sendkey shift-tab", 1), ("sendkey ret", 3), (f"screendump {sys.argv[2]}/back.ppm", 3),
                   *[("sendkey shift-tab", .4)] * 2, ("sendkey ret", 3), (f"screendump {sys.argv[2]}/settings.ppm", 3),
-                  ("sendkey ret", 6), (f"screendump {sys.argv[2]}/wifi.ppm", 3), ("sendkey shift-tab", 1), ("sendkey ret", 3),
+                  ("sendkey ret", 6), (f"screendump {sys.argv[2]}/wifi.ppm", 3), *[("sendkey shift-tab", 1)] * 2, ("sendkey ret", 3),
                   ("sendkey shift-tab", 1), ("sendkey ret", 3), ("sendkey shift-tab", .4), ("sendkey ret", 3), (f"screendump {sys.argv[2]}/power.ppm", 3), ("sendkey ret", 2)):
     s.sendall((cmd + "\n").encode()); time.sleep(wait)
 EOF

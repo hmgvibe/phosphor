@@ -171,7 +171,7 @@ class App(Home, Network, System, Storage, Camera, SelfCheck, Link, Floats, Vault
         else:       # 沒有面板的頁面，直放時鍵盤要用滿整個寬度，只有標題往內縮
             shapes.append(lambda tall: head.set_margin_start(100 if tall else 0))
         main.append(head)
-        main.append(Gtk.ScrolledWindow(child=body, vexpand=True, focusable=False, hscrollbar_policy=Gtk.PolicyType.NEVER) if panel and scroll else body)
+        main.append(Gtk.ScrolledWindow(child=body, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER) if panel and scroll else body)
         whole, fit = self.frame(main, panel)
         self.enter(title, whole)
         self.root(whole, *shapes, fit)
