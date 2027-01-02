@@ -44,9 +44,13 @@ for f in usr/local/sbin/surface-vault usr/bin/systemd-cryptsetup usr/bin/systemd
 [ -L "$R/etc/systemd/system/sockets.target.wants/surface-vault.socket" ] || { echo "  沒有啟用 surface-vault.socket" >&2; fail=1; }
 ls "$R"/lib/modules/*surface*/kernel/drivers/md/dm-crypt.ko* >/dev/null 2>&1 || { echo "  缺加密的核心模組" >&2; fail=1; }
 [ ! -e "$R/etc/phosphor-vault" ] || { echo "  映像不能標示成已加密" >&2; fail=1; }
+# 螢幕方向與圖示
+for f in usr/local/bin/surface-rotate usr/local/sbin/surface-sensor etc/systemd/system/surface-sensor.service \
+  usr/local/share/surface/{back,wifi,host,browser,folder,file,camera,check,download,disk,usb,settings,power,logo}.png; do need "$f"; done
+[ -L "$R/etc/systemd/system/multi-user.target.wants/surface-sensor.service" ] || { echo "  沒有啟用 surface-sensor.service" >&2; fail=1; }
 # 檔案頁和終端機
 for f in usr/bin/foot usr/bin/tmux etc/xdg/foot/phosphor.ini etc/phosphor-tmux.conf usr/local/bin/surface-terminal \
-  usr/local/sbin/surface-usb usr/local/share/surface/files.py usr/local/share/surface/phosphor/{core,widgets,app,home,link,network,system,storage,camera,floats,selfcheck,vault}.py usr/local/share/surface/phosphor/style.css etc/systemd/system/surface-usb-{mount,eject}.service; do need "$f"; done
+  usr/local/sbin/surface-usb usr/local/share/surface/files.py usr/local/share/surface/phosphor/{core,widgets,app,home,link,network,system,storage,camera,floats,selfcheck,vault,screen}.py usr/local/share/surface/phosphor/style.css etc/systemd/system/surface-usb-{mount,eject}.service; do need "$f"; done
 for m in exfat/exfat ntfs3/ntfs3; do
   ls "$R"/lib/modules/*surface*/kernel/fs/$m.ko* >/dev/null 2>&1 || { echo "  缺隨身碟格式的核心模組 $m" >&2; fail=1; }
 done

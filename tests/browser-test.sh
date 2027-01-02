@@ -95,8 +95,8 @@ for line in open("/dev/ttyS1"):
         time.sleep(.016)
     send((ABS, 0x39, -1), (KEY, 0x14a, 0))
 PY
-# 設定把觸控綁在 Surface 的內建螢幕 eDP-1；虛擬機沒有這個螢幕，Sway 會因此停用觸控
-as swaymsg -q 'input type:touch map_to_output *'
+# 設定把觸控綁在 Surface 的內建螢幕 eDP-1；虛擬機沒有這個螢幕，所以改綁虛擬機的螢幕。要綁定，轉向時觸控才會跟著轉
+as swaymsg -q "input type:touch map_to_output $(as swaymsg -r -t get_outputs | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["name"])')"
 stty -F /dev/ttyS1 raw -echo; python3 /var/tmp/touch.py > /var/tmp/touch.log 2>&1 &
 sleep 3; cat /var/tmp/touch.log; as swaymsg -r -t get_inputs | grep -E '"(identifier|type)"' | paste - - | grep -i touch
 # 第二次：測試網頁
@@ -191,6 +191,11 @@ until_ok terminal_again 20 terminal; sleep 2
 as tmux capture-pane -p -t main | grep -q 'touch xy' && echo terminal_kept=ok || echo terminal_kept=fail
 as tmux send-keys -t main exit Enter; until_ok terminal_exit 20 no_terminal
 until_ok terminal_pid 10 test ! -e "$R/surface-terminal"   # 視窗消失後，還要等鍵盤收掉才會刪除
+# 螢幕方向：在菜單按「直放」，再用直放的座標按「橫放」，確認觸控也跟著轉
+turned() { as swaymsg -r -t get_outputs | grep -q "\"transform\": \"$1\""; }
+echo ROTATE
+until_ok rotate_tall 40 turned 90; sleep 3; echo TALL
+until_ok rotate_back 40 turned normal; sleep 2; echo ROTATED
 cat /var/tmp/terminal.log /home/display/.local/state/terminal.log | tail -8; journalctl -q --no-pager -u 'surface-usb-*' | tail -8
 echo "--- browser.log"; tail -n 15 /home/display/.local/state/browser.log; cat /var/tmp/open.log
 echo "--- sway.log"; tail -n 12 /home/display/.local/state/sway.log
@@ -229,7 +234,7 @@ check() { grep -qE "^$1" <(tr -d '\r' < "$LOG") || { echo "沒有通過：$1" >&
 check 'preinstalled=no'
 for t in install setuid update window keyboard_running back_key keyboard_ended page video no_av1 scale last chinese english outside swipe volume close pid_file rime_user script paging remove \
   usb_mount usb_name folder name_keyboard_ended transfer eject unplugged terminal terminal_keyboard terminal_typed terminal_back \
-  terminal_keyboard_ended terminal_again terminal_kept terminal_exit terminal_pid; do
+  terminal_keyboard_ended terminal_again terminal_kept terminal_exit terminal_pid rotate_tall rotate_back; do
   check "$t=ok"
 done
 check '\[通過\] 找到喇叭'

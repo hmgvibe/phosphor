@@ -8,39 +8,30 @@ import time
 from gi.repository import GLib, Gtk
 
 from . import core
-from .widgets import box, button, label
+from .widgets import box, button, card, grid, label
 
 SPOT, MARGIN = 160, 80      # 圓圈的大小和離邊緣的距離
 
 
 class SelfCheck:
     def selfcheck_page(self):
-        area = box(gap=20, margin_top=24)
+        area, foot = box(), box()
         note = label("正在檢查鏡頭…", "state", wrap=True, xalign=0)
-        go = button("開始檢查觸控", lambda: self.touch_page(items), "main", "go")
-        go.set_visible(False)
-        self.page("自我檢查", note, area, go, back=self.check_page)
+        self.page("自我檢查", area, back=self.check_page, side=[label("第 1 步，共 2 步", "state", xalign=0), label("鏡頭", "big", xalign=0), note], foot=[foot])
         token = self.checking = object()    # 離開這一頁時 stop_camera 會清掉，背景的拍攝就停止
-        items = []
 
-        def done(result):
+        def done(items):
             if self.checking is not token:
                 return
-            items.extend(result)
-            for ok, name, text in items:
-                area.append(self.result_row(ok, name, text))
-            note.set_label("接下來依序點五個圓圈的中心，確認觸控位置。")
-            go.set_visible(True)
+            area.append(self.results(items))
+            note.set_label("鏡頭檢查完了。接下來依序點五個圓圈的中心，確認觸控位置。")
+            go = button("檢查觸控", lambda: self.touch_page(items), "main", "go")
+            foot.append(go)
             go.grab_focus()
         self.background(lambda: self.try_cameras(lambda: self.checking is token), done)
 
-    def result_row(self, ok, name, text):
-        card = box(False, gap=28)
-        card.add_css_class("item")
-        card.append(label("●", "dot", "on" if ok else "bad"))
-        card.append(label(name, "name", xalign=0, hexpand=True))
-        card.append(label(text, "note"))
-        return card
+    def results(self, items):
+        return grid(*(card(name, text, "on" if ok else "bad") for ok, name, text in items))
 
     def try_cameras(self, wanted):
         """在背景執行：前後鏡頭各拍一段，看最後一張有沒有內容。影像不會儲存。"""
@@ -137,7 +128,7 @@ class SelfCheck:
         screen.add_controller(tap)
         show()
         self.enter("觸控", screen)
-        self.win.set_child(screen)
+        self.root(screen)
 
     def finish_selfcheck(self, items, offsets):
         problem, note = core.touch_problem(offsets)
@@ -146,10 +137,8 @@ class SelfCheck:
         core.write_line(core.SELFTEST_FILE, json.dumps(
             {"version": version, "at": time.strftime("%Y-%m-%d %H:%M"), "items": items}, ensure_ascii=False))
         bad = sum(not ok for ok, _, _ in items)
-        area = box(gap=20, margin_top=24)
-        for ok, name, text in items:
-            area.append(self.result_row(ok, name, text))
-        again = button("再檢查一次", self.selfcheck_page)
-        self.page("自我檢查結果", label(f"{bad} 項有問題，可以到「系統檢查」存下回報。" if bad else "鏡頭和觸控都正常。", "state", xalign=0),
-                  area, back=self.check_page, actions=[again])
+        again = button("再檢查一次", self.selfcheck_page, "go")
+        self.page("自我檢查", self.results(items), back=self.check_page, foot=[again],
+                  side=[label("結果", "state", xalign=0), label(f"{bad} 項有問題" if bad else "全部正常", "big", xalign=0),
+                        label("可以到「系統檢查」按「存下回報」。" if bad else "鏡頭和觸控都沒有問題。", "state", wrap=True, xalign=0)])
         again.grab_focus()

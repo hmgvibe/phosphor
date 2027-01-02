@@ -1,0 +1,20 @@
+#!/bin/sh
+# 方向感應器：新核心開機時常常沒有成功啟動它，重新綁定一次驅動就可能出現（linux-surface 的 issue 2140）。
+# 沒有成功也沒關係，主畫面就只提供手動切換方向。
+PCI=${PCI:-/sys/bus/pci} IIO=${IIO:-/sys/bus/iio/devices} PAUSE=${PAUSE:-1}
+found() { grep -qsx accel_3d "$IIO"/iio?device*/name; }
+wait_for() { i=0; while [ $i -lt "$1" ]; do found && { echo "方向感應器可以用"; exit 0; }; sleep "$PAUSE"; i=$((i + 1)); done; }
+dev=
+for d in "$PCI"/devices/*; do
+  [ "$(cat "$d/vendor" 2>/dev/null):$(cat "$d/device" 2>/dev/null)" = 0x8086:0x34fc ] && dev=${d##*/}
+done
+[ -n "$dev" ] || exit 0
+wait_for 15
+echo "方向感應器沒有出現，重新綁定驅動"
+modprobe intel_ish_ipc 2>/dev/null || true
+if [ -e "$PCI/devices/$dev/driver" ]; then echo "$dev" > "$PCI/devices/$dev/driver/unbind"; fi
+sleep "$PAUSE"
+echo "$dev" > "$PCI/drivers/intel_ish_ipc/bind" || true
+wait_for 20
+echo "還是沒有方向感應器"
+exit 0

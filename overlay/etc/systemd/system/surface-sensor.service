@@ -1,0 +1,10 @@
+[Unit]
+Description=讓方向感應器出現
+# Type=simple：在背景慢慢試，不拖慢開機
+ConditionVirtualization=no
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/surface-sensor
+TimeoutStopSec=5
+[Install]
+WantedBy=multi-user.target

@@ -148,7 +148,7 @@ fi
 systemctl set-default multi-user.target
 systemctl enable NetworkManager.service nftables.service systemd-timesyncd.service \
   thermald.service surface-grow-root.service surface-restore-settings.service \
-  surface-update-auto.timer surface-update-confirm.service surface-disk.service surface-vault.socket
+  surface-update-auto.timer surface-update-confirm.service surface-disk.service surface-vault.socket surface-sensor.service
 systemctl mask ksmbd.service   # 由 surface-disk 自己啟動，才能先掛載和設好防火牆
 systemctl disable NetworkManager-wait-online.service || true
 systemctl mask systemd-networkd.service sleep.target suspend.target hibernate.target hybrid-sleep.target

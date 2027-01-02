@@ -52,13 +52,16 @@ print("camera_frames=%s" % ("ok" if (w, h, len(data)) == (1296, 972, 1296 * 972 
 # 鏡像：左紅右藍的圖畫出來要變成左藍右紅，而且置中
 Gtk.init()
 r = Gsk.CairoRenderer(); r.realize_for_display(Gdk.Display.get_default())
-def corners(mirror):
+def corners(mirror, w=4, h=1, turn=0):
     t = Gdk.MemoryTexture.new(2, 1, Gdk.MemoryFormat.R8G8B8A8, GLib.Bytes.new(b"\xff\0\0\xff\0\0\xff\xff"), 8)
-    s = Gtk.Snapshot(); ui.draw_frame(Graphene, s, t, 4, 1, mirror)
-    d = Gdk.TextureDownloader.new(r.render_texture(s.to_node(), Graphene.Rect().init(0, 0, 4, 1)))
+    s = Gtk.Snapshot(); ui.draw_frame(Graphene, s, t, w, h, mirror, turn)
+    d = Gdk.TextureDownloader.new(r.render_texture(s.to_node(), Graphene.Rect().init(0, 0, w, h)))
     d.set_format(Gdk.MemoryFormat.R8G8B8A8); data = d.download_bytes()[0].get_data()
     return "".join("R" if data[i] > 200 else "B" if data[i + 2] > 200 else "." for i in range(0, 16, 4))
 print("camera_mirror=%s" % ("ok" if (corners(False), corners(True)) == (".RB.", ".BR.") else (corners(False), corners(True))))
+# 直放時鏡頭跟著機身轉，影像要轉回來：左邊的紅色到下面；直放反向則到上面
+turned = corners(False, 1, 4, 90), corners(False, 1, 4, 270)
+print("camera_turn=%s" % ("ok" if turned == (".BR.", ".RB.") else turned))
 EOF
 # 傳到主電腦：服務能啟動；名稱能被查到；不是主電腦就拒絕。最後留著彩條，讓 boot-test.sh 從外面用 RTSP 和 ONVIF 接收
 U="runuser -u display -- env XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus systemctl --user"

@@ -1,0 +1,8 @@
+#!/bin/sh
+# 螢幕方向：surface-rotate [normal|90|270]。沒有指定時用主畫面上次選的方向。整個畫面、觸控和筆都會跟著轉
+set -eu
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/surface-display"
+way=${1:-$(head -n1 "$CONF/portrait" 2>/dev/null || true)}
+case "$way" in 90|270) ;; *) way=normal ;; esac   # auto 也先橫放，再由主畫面依感應器決定
+swaymsg -q "output * transform $way"
+echo "$way" > "${XDG_RUNTIME_DIR:-/tmp}/surface-turn"   # surface-session 用它決定串流的長寬

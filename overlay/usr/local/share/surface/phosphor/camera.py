@@ -2,26 +2,31 @@
 import os
 import time
 
-from gi.repository import GLib, Gdk
+from gi.repository import GLib, Gdk, Gtk
 
 from . import core
-from .widgets import box, CameraView, label, switch, tile
+from .widgets import CameraView, label, segments, switch
 
 
 class Camera:
     # 鏡頭預覽：只有這一頁開著時才會拍攝，離開就停止。畫面只顯示，不儲存也不傳送
     def camera_page(self):
-        picture = CameraView(vexpand=True, hexpand=True)
+        picture = CameraView(overflow=Gtk.Overflow.HIDDEN)
+        picture.add_css_class("viewfinder")
         note = label("正在啟動鏡頭…第一次使用會先從 Microsoft 下載 31 MB 的韌體。" if not os.path.exists(core.CAMERA_FIRMWARE)
                      else "正在啟動鏡頭…", "state", wrap=True, xalign=0, selectable=False)
-        row, choices = box(False, gap=20, homogeneous=True), {}
-        for what, name in (("index", "鏡頭"), ("size", "大小"), ("color", "色彩")):
-            b, choices[what] = tile(name, "…", lambda w=what: self.next_camera(w), "small")
-            row.append(b)
-        share = switch("傳到主電腦", core.read_line(core.SHARE_FILE) == "on", self.share_camera)
-        self.page("鏡頭", note, picture, row, actions=[share])
-        cam = self.camera = {"picture": picture, "note": note, "names": [], "index": 0, "size": 0, "color": core.read_camera()[1],
-                             "pipeline": None, "frames": 0, "since": 0, "pending": False, "tried": 0, "choices": choices}
+        code, color = core.read_camera()
+        cam = {"picture": picture, "note": note, "names": [], "index": core.CAMERA_CODES.index(code), "size": 0, "color": color,
+                             "pipeline": None, "frames": 0, "since": 0, "pending": False, "tried": 0, "choices": {}}
+        side = []
+        for what, name, options in (("index", "鏡頭", ("前鏡頭", "後鏡頭")), ("size", "畫面大小", ["%d × %d" % s for s in core.CAMERA_SIZES]),
+                                    ("color", "色彩", [n for n, _ in core.CAMERA_COLORS])):
+            seg, cam["choices"][what] = segments(options, cam[what], lambda i, what=what: self.set_camera(what, i))
+            side += [label(name, "head", xalign=0, margin_top=16 if side else 0), seg]
+        share = switch("傳到主電腦", "主電腦打開鏡頭時才會拍攝", core.read_line(core.SHARE_FILE) == "on", self.share_camera)
+        # 直放時影像是直的，所以高一點
+        self.page("鏡頭", picture, note, side=side, foot=[share], shape=lambda tall: picture.set_size_request(-1, 1400 if tall else 868))
+        self.camera = cam      # 換頁時會清掉，所以在 page 之後
         if os.path.exists(core.CAMERA_LIVE):
             note.set_label("主電腦正在使用鏡頭，所以不能預覽。先關掉主電腦上使用鏡頭的程式，或按「傳到主電腦」停止。")
             return
@@ -46,7 +51,8 @@ class Camera:
                 return
             if isinstance(result, list) and result:
                 cam["names"] = result
-                cam["index"] = next((i for i, n in enumerate(result) if core.read_camera()[0] in n), 0)
+                for b, code in zip(cam["choices"]["index"], core.CAMERA_CODES):     # 找不到的就不能選
+                    b.set_sensitive(any(code in n for n in result))
                 self.start_camera()
                 GLib.timeout_add(1000, self.watch_camera, cam)
             else:
@@ -66,20 +72,18 @@ class Camera:
         cam, Gst = self.camera, self.camera["gst"]
         self.stop_pipeline(cam)
         source = Gst.ElementFactory.make("libcamerasrc")
-        name = cam["names"][cam["index"]]
+        name = self.camera_name(cam)
         source.set_property("camera-name", name)
         cam["source"] = source
         self.color_camera(cam)
         settle = core.Settle()       # 先留著上一個畫面，等新的亮度穩定再換，才不會閃
         cam.update(frames=0, shown=0, settle=settle, since=time.monotonic(), pending=False, picked=time.monotonic())
         run_id = cam["run"] = object()
-        cam["choices"]["index"].set_label("前鏡頭" if "CAMF" in name else "後鏡頭" if "CAMR" in name else name)
-        cam["choices"]["size"].set_label("%d × %d" % core.CAMERA_SIZES[cam["size"]])
 
         def show(w, h, data):
             if self.camera is cam and cam["run"] is run_id:
                 cam["picture"].set_frame(Gdk.MemoryTexture.new(
-                    w, h, Gdk.MemoryFormat.R8G8B8A8, GLib.Bytes.new(data), w * 4), "CAMF" in name)
+                    w, h, Gdk.MemoryFormat.R8G8B8A8, GLib.Bytes.new(data), w * 4), "CAMF" in name, self.turned())
                 cam["actual"] = (w, h)
             cam["pending"] = False
 
@@ -93,10 +97,8 @@ class Camera:
 
     def color_camera(self, cam):
         """套用色彩。拍攝中也能直接改，不必重新啟動鏡頭。"""
-        text, value = core.CAMERA_COLORS[cam["color"]]
         if cam["source"].find_property("saturation"):
-            cam["source"].set_property("saturation", value)
-        cam["choices"]["color"].set_label(text)
+            cam["source"].set_property("saturation", core.CAMERA_COLORS[cam["color"]][1])
 
     def watch_camera(self, cam):
         """每秒更新張數；出錯或 8 秒沒有畫面就換下一個大小，都試過才算失敗。"""
@@ -113,6 +115,7 @@ class Camera:
             if cam["tried"] < len(core.CAMERA_SIZES):
                 cam["size"] = (cam["size"] + 1) % len(core.CAMERA_SIZES)
                 self.start_camera()
+                cam["choices"]["size"][cam["size"]].set_active(True)
             else:
                 self.stop_pipeline(cam)
                 self.camera_failed("鏡頭沒有畫面\n" + "\n".join(cam["reasons"]))
@@ -121,20 +124,27 @@ class Camera:
             rate = (cam["frames"] - cam["shown"]) / max(now - cam["since"], .1)
             cam["shown"], cam["since"] = cam["frames"], now
             w, h = cam.get("actual", (0, 0))
-            mirror = "　預覽像照鏡子，傳出去的方向是正常的" if "CAMF" in cam["names"][cam["index"]] else ""
+            mirror = "　預覽像照鏡子，傳出去的方向是正常的" if "CAMF" in self.camera_name(cam) else ""
             cam["note"].set_label(f"實際 {w} × {h}　每秒 {rate:.0f} 張{mirror}")
         return True
 
-    def next_camera(self, what):
+    def camera_name(self, cam):
+        return next((n for n in cam["names"] if core.CAMERA_CODES[cam["index"]] in n), cam["names"][0])
+
+    def turned(self):
+        """螢幕轉了幾度。"""
+        way = core.read_line(core.TURN_FILE)
+        return int(way) if self.tall and way.isdigit() else 0
+
+    def set_camera(self, what, i):
         cam = self.camera
-        if cam and cam["names"]:
-            choices = {"index": cam["names"], "size": core.CAMERA_SIZES, "color": core.CAMERA_COLORS}[what]
-            cam[what] = (cam[what] + 1) % len(choices)
-            name = cam["names"][cam["index"]]
-            core.write_line(core.CAMERA_FILE, f"{'CAMR' if 'CAMR' in name else 'CAMF'} {cam['color']}")
-            if what == "color" and cam["pipeline"]:
-                self.color_camera(cam)
-                return
+        if not cam or cam[what] == i:      # 自動換大小時，按鈕也會跟著切換
+            return
+        cam[what] = i
+        core.write_line(core.CAMERA_FILE, f"{core.CAMERA_CODES[cam['index']]} {cam['color']}")
+        if what == "color" and cam["pipeline"]:
+            self.color_camera(cam)
+        elif cam["names"]:
             cam["tried"] = 0
             cam["note"].set_label("正在切換…")
             self.start_camera()

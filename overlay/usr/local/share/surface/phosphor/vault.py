@@ -4,7 +4,7 @@ import os
 from gi.repository import Gdk, GLib, Gtk
 
 from . import core
-from .widgets import ART, box, button, key, label, switch
+from .widgets import art, box, button, card, confirm, grid, icon, key, label, switch
 
 
 class Vault:
@@ -27,6 +27,7 @@ class Vault:
 
             def restore():
                 core.run(["surface-brightness", "restore"])
+                core.run(["surface-rotate"])
                 core.run(["systemctl", "--user", "try-restart", "wireplumber.service"])
                 if core.read_line(core.SHARE_FILE) == "on":
                     core.run(["systemctl", "--user", "start", "surface-camera-share.service"])
@@ -74,19 +75,19 @@ class Vault:
                 msg.set_label("正在確認…")
                 accept(state["text"], reply)
 
-        grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True, column_spacing=18, row_spacing=18, halign=Gtk.Align.CENTER)
-        across = 8 if letters else 3
+        keys_grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True, column_spacing=18, row_spacing=18, halign=Gtk.Align.CENTER)
+        across, small = (8, ("small",)) if letters else (3, ())     # 直放時字母鍵要窄一點才放得下
         keys = core.KEY_LETTERS if letters else "123456789"
         for i, ch in enumerate(keys):
-            grid.attach(key(ch, lambda ch=ch: add(ch), "pad"), i % across, i // across, 1, 1)
+            keys_grid.attach(key(ch, lambda ch=ch: add(ch), "pad", *small), i % across, i // across, 1, 1)
         ok = key(done, finish, "main", "pad", on_release=True)
-        remove = key("刪除", erase, "word", "pad", repeat=True)
+        remove = key("刪除", erase, "word", "pad", *small, repeat=True)
         if letters:
-            grid.attach(remove, 7, 3, 1, 1)
-            grid.attach(ok, 0, 4, 8, 1)
+            keys_grid.attach(remove, 7, 3, 1, 1)
+            keys_grid.attach(ok, 0, 4, 8, 1)
         else:
             for x, w in enumerate((remove, key("0", lambda: add("0"), "pad"), ok)):
-                grid.attach(w, x, 3, 1, 1)
+                keys_grid.attach(w, x, 3, 1, 1)
 
         def typed(_, value, *__):       # 接了實體鍵盤也能輸入
             name = (Gdk.keyval_name(value) or "").replace("KP_", "")
@@ -103,7 +104,7 @@ class Vault:
         keyboard.connect("key-pressed", typed)
         area.set_focusable(True)
         area.add_controller(keyboard)
-        for w in (msg, shown, grid):
+        for w in (msg, shown, keys_grid):
             area.append(w)
         show()
         return area
@@ -121,28 +122,20 @@ class Vault:
                     reply(answer.get("text") or "無法解鎖，請再試一次。", answer.get("wait", 0))
             self.background(lambda: core.vault_ask("verify" if self.locked else "unlock", pin=pin), done)
         pad = self.pad("輸入 PIN 解鎖", accept, done="解鎖")
-        top = box(False, margin_top=88, margin_start=112, margin_end=88)
-        logo = Gtk.Picture.new_for_filename(ART + "logo.png")
-        logo.set_can_shrink(False)
-        logo.set_valign(Gtk.Align.CENTER)
-        top.append(logo)
+        top = box(False, margin_top=88, margin_start=112, margin_end=116)     # 電源按鈕和主畫面的在同一個位置
+        top.append(art("logo"))
         top.append(box(hexpand=True))
-        off = button("", self.power_popup, "icon")
-        off.set_tooltip_text("電源")
-        picture = Gtk.Picture.new_for_filename(ART + "power.png")
-        picture.set_can_shrink(False)
-        picture.set_halign(Gtk.Align.CENTER)
-        picture.set_valign(Gtk.Align.CENTER)
-        off.set_child(picture)
-        top.append(off)
+        top.append(icon("power", "電源", self.power_popup))
         page = box(gap=0)
         page.append(top)
         page.append(pad)
-        page.append(box(False, halign=Gtk.Align.CENTER, margin_bottom=88))
-        page.get_last_child().append(button("忘記 PIN", self.recover_page, "back"))
+        forgot = button("忘記 PIN", self.recover_page)
+        forgot.set_halign(Gtk.Align.CENTER)
+        forgot.set_margin_bottom(88)
+        page.append(forgot)
         self.trail = []
         self.enter("鎖定", page)
-        self.win.set_child(Gtk.Overlay(child=page))
+        self.root(Gtk.Overlay(child=page))
         pad.grab_focus()
 
     def pad_page(self, title, note, accept, back, **options):
@@ -191,25 +184,20 @@ class Vault:
             self.background(lambda: core.vault_ask("verify", pin=old), checked)
         self.pad_page("變更 PIN", "輸入現在的 PIN", accept, self.settings_page)
 
-    def vault_bar(self):
-        """菜單裡的一列。只有安裝在內建硬碟的系統才有。"""
-        bar = box(False)
-        bar.add_css_class("bar")
+    def vault_controls(self):
+        """菜單面板裡的 PIN 設定：(開關, 按鈕)。只有安裝在內建硬碟的系統才有。"""
         if core.vault_state() == "off":
-            bar.append(label("個人資料沒有加密，遺失時可能被讀取", "state", xalign=0, hexpand=True))
-            bar.append(button("設定 PIN 與加密", self.vault_page, "main"))
-        else:
-            bar.append(label("已加密，每次開機要輸入 PIN", "state", xalign=0, hexpand=True))
-            bar.append(switch("熄屏後也要 PIN", core.read_line(core.LOCK_FILE) != "off",
-                              lambda on: core.write_line(core.LOCK_FILE, "on" if on else "off")))
-            bar.append(button("變更 PIN", self.change_page))
-        return bar
+            return [label("個人資料沒有加密，遺失時可能被讀取。", "warn", wrap=True, xalign=0, margin_top=24)], [button("設定 PIN 與加密", self.vault_page, "main", "go")]
+        return [switch("熄屏後也要 PIN", "資料已加密，每次開機都要輸入", core.read_line(core.LOCK_FILE) != "off",
+                       lambda on: core.write_line(core.LOCK_FILE, "on" if on else "off"))], [button("變更 PIN", self.change_page)]
 
     def vault_page(self):
         state = label("正在檢查…", "state", wrap=True, xalign=0)
-        area = box(gap=36, margin_top=40)
+        area, foot = box(gap=36), box()
         area.append(state)
-        self.page("開機 PIN 與加密", area, back=self.settings_page)
+        self.page("開機 PIN 與加密", area, back=self.settings_page, foot=[foot],
+                  side=[label("設定後", "state", xalign=0), label("每次開機輸入 PIN", "big", wrap=True, xalign=0),
+                        label("忘記時可以用復原金鑰。兩個都遺失，資料就救不回來。", "state", wrap=True, xalign=0)])
 
         def done(got):
             if not area.get_root():
@@ -218,44 +206,29 @@ class Vault:
                 state.set_label(got.get("text") or ("內建硬碟沒有足夠的空間。" if got.get("tpm") else
                                 "找不到安全晶片（TPM）。請關機後按住音量加再開機，在 Security 打開它。"))
                 return
-            state.set_label("加密的範圍：資料碟、下載的檔案、Wi-Fi 密碼、主電腦的配對，以及瀏覽器的登入狀態。\n"
-                            "設定後，每次開機都要輸入 PIN。忘記時可以用復原金鑰；兩個都遺失，資料就救不回來。\n"
-                            "需要幾分鐘，請接上電源，過程中不要關機。")
+            state.set_label("這些資料會加密")
+            area.append(grid(card("檔案", "資料碟和下載"), card("Wi-Fi", "連過的網路和密碼"), card("主電腦", "Moonlight 的配對"), card("瀏覽器", "登入狀態和書籤")))
+            area.append(label("需要幾分鐘，請接上電源，過程中不要關機。", "state", wrap=True, xalign=0))
             go = button("設定 PIN", lambda: self.choose_pin("設定 PIN", lambda pin, reply: self.vault_key(pin, bool(got["files"]), reply), self.vault_page), "main", "go")
             if got["files"]:
-                area.append(label(f"資料碟裡有 {got['files']} 個檔案（{core.files.size_text(got['size'])}），加密時會全部刪除，請先搬到主電腦。", "warn", wrap=True, xalign=0))
-                b = Gtk.ToggleButton(focus_on_click=False)
-                b.add_css_class("option")
-                line = box(False)
-                line.append(label("需要的檔案都已經搬走，可以刪除", xalign=0, hexpand=True))
-                mark = label("按一下確認", "note")
-                line.append(mark)
-                b.set_child(line)
+                area.append(label(f"資料碟裡有 {got['files']} 個檔案（{core.files.size_text(got['size'])}），加密時會全部刪除，請先搬到主電腦。", "warn", wrap=True, xalign=0, margin_top=24))
+                ready = confirm("需要的檔案都已經搬走，可以刪除", lambda: go.set_sensitive(ready.get_active()))
+                area.append(grid(ready))
                 go.set_sensitive(False)
-
-                def toggled(w):
-                    mark.set_label("✓ 已確認" if w.get_active() else "按一下確認")
-                    go.set_sensitive(w.get_active())
-                b.connect("toggled", toggled)
-                area.append(b)
-            area.append(go)
+            foot.append(go)
             go.grab_focus()
         self.background(lambda: core.vault_ask("info"), done)
 
     def vault_key(self, pin, erase, reply):
         """顯示復原金鑰，並確認使用者真的抄下來了。"""
         def show(code):
-            groups = [code[i:i + 4] for i in range(0, len(code), 4)]
-            grid = Gtk.Grid(column_homogeneous=True, column_spacing=36, row_spacing=36, halign=Gtk.Align.CENTER, margin_top=40, margin_bottom=40)
-            for i, text in enumerate(groups):
-                grid.attach(label(text, "code"), i % 3, i // 3, 1, 1)
-            go = button("我抄好了", confirm, "main", "go")
-            self.page("復原金鑰", label("請照順序抄在紙上，或用手機拍下來。它不會再顯示，也不要只存在這台 Surface。\n"
-                                    "忘記 PIN 或安全晶片被重設時，只能靠它打開資料。", "state", wrap=True, xalign=0),
-                      grid, go, back=self.vault_page)
+            go = button("我抄好了", ask, "main", "go")
+            self.page("復原金鑰", grid(*(label(code[i:i + 4], "code") for i in range(0, len(code), 4)), columns=3), back=self.vault_page, foot=[go],
+                      side=[label("現在就做", "state", xalign=0), label("抄在紙上，或用手機拍下來", "big", wrap=True, xalign=0),
+                            label("請照順序抄。它不會再顯示，也不要只存在這台 Surface。\n忘記 PIN 或安全晶片被重設時，只能靠它打開資料。", "state", wrap=True, xalign=0)])
             go.grab_focus()
 
-        def confirm():
+        def ask():
             def check(text, answer):
                 if text == code[0][-4:]:
                     self.encrypt(pin, code[0], erase)
@@ -274,14 +247,8 @@ class Vault:
 
     def encrypt(self, pin, code, erase):
         self.installing = True       # 過程中不熄屏、不連線、不能返回
-        self.live = None
-        self.stop_camera()
         title, state, bar = label("正在加密", "title", xalign=0), label("正在準備…", "state", wrap=True, xalign=0), Gtk.ProgressBar()
-        card = box(gap=48, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
-        card.set_size_request(1500, -1)
-        for w in (title, bar, state, label("請不要關機或拔掉電源。", "dim", xalign=0)):
-            card.append(w)
-        self.win.set_child(card)
+        card = self.dialog(title, bar, state, label("請不要關機或拔掉電源。", "dim", xalign=0))
 
         def watch():
             if self.installing:
@@ -304,7 +271,7 @@ class Vault:
                 title.set_label("加密還沒全部完成" if on else "沒有加密成功")
                 state.set_label((got.get("text") or "加密程式沒有回應。") + (
                     "\n個人資料已經加密，但舊資料還沒清完；重新開機並解鎖後會自動接著清除。" if on else "\n個人資料沒有更動。"))
-            last = button("完成" if got.get("ok") else "返回", self.home, "main", "go")
+            last = button("完成" if got.get("ok") else "返回", self.home, "main")
             card.append(last)
             last.grab_focus()
         GLib.timeout_add(500, watch)

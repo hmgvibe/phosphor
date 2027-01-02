@@ -28,11 +28,12 @@ AUTO_FILE = os.path.join(CONF, "auto")  # 內容是 off 時不自動連線
 MOTION_FILE = os.path.join(CONF, "motion")  # 內容是 off 時不播放介面動畫
 CAMERA_FILE = os.path.join(CONF, "camera")  # 傳到主電腦要用的鏡頭和色彩，例如 CAMF 0
 BRIGHTNESS_FILE = os.path.join(CONF, "brightness")  # surface-brightness 存的「亮度 最大值」
-PORTRAIT_FILE = os.path.join(CONF, "portrait")  # 串流時直放：90 或 270 度；沒有或 off 是橫放
+PORTRAIT_FILE = os.path.join(CONF, "portrait")  # 螢幕方向：90 或 270 是直放，auto 跟著感應器，沒有或 off 是橫放
 STREAMS_FILE = os.path.join(CONF, "streams")  # 每次串流的成績，一行一次
 SHARE_FILE = os.path.join(CONF, "camera-share")  # 內容是 on 時可以傳到主電腦
 RUN_DIR = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 IDLE_FILE = os.path.join(RUN_DIR, "surface-idle")        # swayidle：5 秒沒有操作
+TURN_FILE = os.path.join(RUN_DIR, "surface-turn")        # surface-rotate：螢幕現在的方向
 CLI_FILE = os.path.join(RUN_DIR, "surface-cli-stream")   # surface-session：主畫面開的串流正在跑
 STATS_FILE = os.path.join(RUN_DIR, "surface-last-stream")   # surface-session：剛結束的串流
 MANUAL_FILE = os.path.join(RUN_DIR, "surface-manual")    # surface-session：使用者自己離開
@@ -57,6 +58,7 @@ CAMERA_LOG = "/run/surface-camera.log"
 CAMERA_LIVE = os.path.join(RUN_DIR, "surface-camera-live")  # 存在：正在傳到主電腦
 # 前面的不能用就自動換下一個。1280x720 以下會換成感光元件的低解析度模式，實測 640x480 會爆閃，所以不提供
 CAMERA_SIZES = [(1920, 1080), (1296, 972)]
+CAMERA_CODES = ("CAMF", "CAMR")   # 前鏡頭、後鏡頭在名稱裡的代號
 CAMERA_COLORS = [("標準", 1.0), ("鮮豔", 1.3), ("更鮮豔", 1.6)]  # 色彩校正之後再乘上的飽和度
 
 
@@ -96,9 +98,40 @@ def weak_pin(pin):
     return ""
 
 
+def direction():
+    """使用者選的螢幕方向：off、90、270、auto。"""
+    got = read_line(PORTRAIT_FILE)
+    return got if got in ("90", "270", "auto") else "off"
+
+
+def tilt_sensor(base="/sys/bus/iio/devices"):
+    """方向感應器的資料夾，找不到是 None。"""
+    for path in sorted(glob.glob(os.path.join(base, "iio?device*"))):
+        if read_line(os.path.join(path, "name")) == "accel_3d":
+            return path
+    return None
+
+
+def tilt_way(x, y, z):
+    """重力的方向 → 螢幕要轉幾度。平放或角度不明顯時是 None，維持原狀。"""
+    if abs(x) > 1.7 * abs(y) and abs(x) > .5 * abs(z):
+        return "270" if x > 0 else "90"
+    if -y > 1.7 * abs(x) and -y > .3 * abs(z):
+        return "normal"
+    return None
+
+
+def read_tilt(base="/sys/bus/iio/devices"):
+    path = tilt_sensor(base)
+    try:
+        return tilt_way(*(int(read_line(os.path.join(path, f"in_accel_{a}_raw"))) for a in "xyz")) if path else None
+    except ValueError:
+        return None
+
+
 def camera_order(names):
-    """前鏡頭排第一。名稱是韌體裡的路徑，前鏡頭是 CAMF，後鏡頭是 CAMR。"""
-    return sorted(names, key=lambda n: ("CAMF" not in n, n))
+    """前鏡頭排第一。名稱是韌體裡的路徑，前鏡頭是 CAMF，後鏡頭是 CAMR；紅外線鏡頭沒有驅動能用，不列出來。"""
+    return sorted([n for n in names if "CAMF" in n or "CAMR" in n] or names, key=lambda n: ("CAMF" not in n, n))
 
 
 def camera_names(Gst):
@@ -170,15 +203,19 @@ def camera_pipeline(Gst, source, size, on_frame):
     return pipeline
 
 
-def draw_frame(Graphene, snapshot, texture, width, height, mirror):
-    """把影像置中畫進 width x height，太大就等比縮小。mirror：左右相反，像照鏡子，只影響預覽。"""
+def draw_frame(Graphene, snapshot, texture, width, height, mirror, turn=0):
+    """把影像置中畫進 width x height，太大就等比縮小。mirror：左右相反，像照鏡子，只影響預覽。
+    turn：螢幕順時針轉了幾度。鏡頭跟著機身一起轉，所以影像要轉回來。"""
     w, h = texture.get_width(), texture.get_height()
-    k = min(1, width / w, height / h)
+    a, b = (h, w) if turn else (w, h)
+    k = min(1, width / a, height / b)
     snapshot.save()
+    snapshot.translate(Graphene.Point().init(width / 2, height / 2))
+    if turn:
+        snapshot.rotate(-turn)
     if mirror:
-        snapshot.translate(Graphene.Point().init(width, 0))
         snapshot.scale(-1, 1)
-    snapshot.append_texture(texture, Graphene.Rect().init((width - w * k) / 2, (height - h * k) / 2, w * k, h * k))
+    snapshot.append_texture(texture, Graphene.Rect().init(-w * k / 2, -h * k / 2, w * k, h * k))
     snapshot.restore()
 
 
@@ -405,15 +442,15 @@ def browser_state(version, line):
 
 
 def browser_last(line):
-    """上次使用瀏覽器的成績；不到一分鐘或沒有資料就是空字串。"""
+    """上次使用瀏覽器的成績：[(項目, 內容)]；不到一分鐘或沒有資料就是空的。"""
     try:
         got = json.loads(line)
         if got["minutes"] < 1:
-            return ""
-        way = "影片由顯示晶片解碼" if got["video"] else "沒有用到影片硬體解碼"
-        return f"{got['minutes']} 分鐘，最高 {got['hot']} 度，處理器平均 {got['busy']}%，{way}"
+            return []
+        return [("時間", f"{got['minutes']} 分鐘"), ("最高溫度", f"{got['hot']} 度"), ("處理器平均", f"{got['busy']}%"),
+                ("影片解碼", "由顯示晶片處理" if got["video"] else "沒有用到硬體解碼")]
     except (ValueError, KeyError, TypeError):
-        return ""
+        return []
 
 
 USB_ERROR = "/run/surface-usb-error"      # surface-usb：讀不到或退不出隨身碟的原因
@@ -660,8 +697,8 @@ def stream_text(r):
     if r.get("latency") is not None:
         note.append(f"延遲 {r['latency']:.0f} ms")
     if r.get("lost"):
-        note.append("中途斷線")
-    return f"{r.get('at', '')}　{quality_name(r.get('quality', ''))}　{length}", "　".join(note)
+        note.insert(0, "中途斷線")
+    return f"{quality_name(r.get('quality', ''))}　{length}", "　".join([r.get("at", "")[5:], *note])
 
 
 def stream_advice(r):

@@ -68,7 +68,7 @@ class Link:
             self.live = None
             self.stop_camera()
             self.trail = []
-            self.win.set_child(box())  # 全黑而且沒有按鈕，喚醒時不會誤觸
+            self.root(box())  # 全黑而且沒有按鈕，喚醒時不會誤觸
             self.background(lambda: core.run(["surface-brightness", "off"]), lambda _: None)
         elif action == "try":
             self.dark = True
@@ -101,6 +101,7 @@ class Link:
         elif self.beat % 5 == 0:
             self.watch()
         self.show_clock()
+        self.follow()
         if self.live and self.beat % 3 == 0:
             self.show_notice()
         return True

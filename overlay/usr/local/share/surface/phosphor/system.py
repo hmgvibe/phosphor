@@ -5,60 +5,48 @@ import time
 from gi.repository import GLib, Gtk, Pango
 
 from . import core
-from .widgets import box, button, label, switch
+from .widgets import box, button, card, confirm, grid, label, pair, switch
 
 
 class System:
     # 檢查與電源
     def check_page(self):
         summary = label("檢查中…", "state")
-        results = Gtk.Grid(column_homogeneous=True, column_spacing=20, row_spacing=16)
-        row = box(False)
-        row.add_css_class("bar")
-        version = "Phosphor 版本 " + (core.read_line("/etc/phosphor-version") or "?")
-        info = label(version, "state", xalign=0, hexpand=True, wrap=True)
-        row.append(info)
+        area = box(gap=36)
+        version = core.read_line("/etc/phosphor-version") or "?"
+        info = label("", "state", xalign=0, wrap=True)
+        side, foot = [label("Phosphor", "state", xalign=0), label("版本 " + version, "big", xalign=0), info], []
         if os.path.exists(core.INSTALLED):
-            row.append(switch("自動更新", core.read_line(core.UPDATE_FILE) != "off",
-                              lambda on: core.write_line(core.UPDATE_FILE, "on" if on else "off")))
+            side.append(switch("自動更新", "背景下載，按了才套用", core.read_line(core.UPDATE_FILE) != "off",
+                               lambda on: core.write_line(core.UPDATE_FILE, "on" if on else "off")))
             start = lambda: self.background(
                 lambda: core.run(["systemctl", "--no-ask-password", "start", "surface-update.service"], timeout=None), lambda _: None)
-            action = button("檢查更新", start)
-            restart = button("重新開機並更新", lambda: self.apply_update(info), "main")
-            row.append(action)
-            row.append(restart)
+            action = button("檢查更新", start, "go")
+            restart = button("重新開機並更新", lambda: self.apply_update(info), "main", "go")
+            restart.set_visible(False)
+            foot = [action, restart]
 
             def show():
-                if not row.get_root():
+                if not info.get_root():
                     return False
                 state, text = core.update_text(core.read_line(core.UPDATE_STATUS), core.read_line(core.UPDATE_STATE + "failed"),
                                           core.read_line(core.UPDATE_STATE + "ready"))
                 if time.monotonic() > self.asked:   # 不要蓋掉「檔案使用中」的提醒
-                    info.set_label(version + ("　" + text if text else ""))
+                    info.set_label(text)
                 action.set_sensitive(state not in ("checking", "downloading", "preparing"))
+                action.set_visible(state != "ready")
                 restart.set_visible(state == "ready")
                 return True
-            restart.set_visible(False)
             GLib.timeout_add_seconds(1, show)
         else:
-            action = button("安裝到這台 Surface…", self.install_page)
-            row.append(action)
-        scroll = box(gap=20)
-        scroll.append(results)
-        streams = core.read_streams()[-5:]
+            info.set_label("正在從隨身碟執行，內建硬碟不會被更動。")
+            action = button("安裝到這台 Surface…", self.install_page, "go")
+            foot = [action]
+        streams = core.read_streams()[-6:]
         if streams:
-            scroll.append(label("最近的串流", "state", xalign=0, margin_top=28))
-            for r in reversed(streams):
-                name, note = core.stream_text(r)
-                card = box(False, gap=28)
-                card.add_css_class("item")
-                card.append(label(name, "name", xalign=0, hexpand=True))
-                card.append(label(note, "note"))
-                scroll.append(card)
-        tools = box(False)
-        tools.add_css_class("bar")
-        tip = label("鏡頭和觸控要在這台 Surface 上檢查", "state", xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
-        tools.append(tip)
+            area.append(label("最近的串流", "head", xalign=0))
+            area.append(grid(*(card(*core.stream_text(r)) for r in reversed(streams))))
+        tip = label("鏡頭和觸控要在這台 Surface 上檢查。", "state", xalign=0, wrap=True, margin_top=24)
 
         def report():
             save.set_sensitive(False)
@@ -69,38 +57,31 @@ class System:
             self.home()
             self.session("terminal")
         checked = core.read_selftest()
-        fresh = checked and checked["version"] == (core.read_line("/etc/phosphor-version") or "?")
-        if fresh:
+        if checked and checked["version"] == version:
             bad = sum(not ok for ok, _, _ in checked["items"])
             tip.set_label(f"自我檢查：{bad} 項有問題" if bad else "自我檢查：全部正常")
         save = button("存下回報", report)
-        for b in (button("自我檢查", self.selfcheck_page, *([] if fresh else ["main"])), save, button("終端機", terminal)):
-            tools.append(b)
-        self.page("系統檢查", Gtk.ScrolledWindow(vexpand=True, child=scroll), row, tools, actions=[summary])
+        self.page("系統檢查", area, note=summary, side=side,
+                  foot=[tip, pair(button("自我檢查", self.selfcheck_page), save, button("終端機", terminal)), *foot])
         action.grab_focus()
 
         def done(result):
             items = core.parse_check(result[1])
             bad = sum(state == "bad" for state, _, _ in items)
-            summary.set_label(f"{bad} 項需要注意" if bad else "全部正常" if items else "無法檢查：" + result[1][-80:])
-            for i, (state, name, note) in enumerate(items):
-                card = box(False, gap=28)
-                card.add_css_class("item")
-                card.append(label("●", "dot", *([state] if state else [])))
-                words = box(gap=2, valign=Gtk.Align.CENTER, hexpand=True)
-                words.append(label(name, "name", xalign=0, ellipsize=Pango.EllipsizeMode.END))
-                if note:
-                    words.append(label(note, "note", xalign=0, ellipsize=Pango.EllipsizeMode.END))
-                card.append(words)
-                results.attach(card, i % 2, i // 2, 1, 1)
+            summary.set_label(f"{bad} 項需要注意" if bad else "全部正常" if items else "無法檢查")
+            if not items:
+                area.append(label(result[1][-300:] or "檢查程式沒有回應。", "warn", xalign=0, wrap=True))
+            # 有問題的排在最前面
+            results = grid(*(card(name, note, state) for state, name, note in sorted(items, key=lambda i: i[0] != "bad")))
+            area.prepend(results)
         self.background(lambda: core.run(["surface-check"]), done)
 
     # 安裝到內建硬碟。會清空硬碟，所以要勾選兩項、再到下一頁確認
     def install_page(self):
         state = label("正在檢查內建硬碟…", "state", wrap=True, xalign=0)
-        area = box(gap=36, margin_top=40)
+        area, side, foot = box(gap=36), box(gap=16), box()
         area.append(state)
-        self.page("安裝到這台 Surface", area, back=self.check_page)
+        self.page("安裝到這台 Surface", area, back=self.check_page, side=[side], foot=[foot])
 
         def done(result):
             if not area.get_root():
@@ -109,56 +90,37 @@ class System:
             if not target:
                 state.set_label(result[1] or "無法檢查內建硬碟。")
                 return
-            state.set_label(f"內建硬碟：{target['model']}　{target['gb']} GB\n目前內容：{target['content']}")
+            for w in (label("內建硬碟", "state", xalign=0), label(target["model"], "big", wrap=True, xalign=0),
+                      label(f"{target['gb']} GB\n目前內容：{target['content']}", "state", wrap=True, xalign=0)):
+                side.append(w)
+            area.remove(state)
             area.append(label("整個內建硬碟會被清空，包括 Windows 和裡面所有檔案，無法復原。", "warn", wrap=True, xalign=0))
-            area.append(label("這支隨身碟上的系統、Wi-Fi、配對和設定會照現在的樣子搬過去。隨身碟不會改動。\n"
-                              "系統會占用 8 GB，其餘空間會變成主電腦可以使用的資料碟。\n"
-                              "需要幾分鐘，請接上電源，過程中不要關機或拔掉隨身碟。", "state", wrap=True, xalign=0))
-            go = button("下一步", lambda: self.install_confirm(target), "choice", "danger")
+            area.append(grid(card("搬過去的內容", "系統、Wi-Fi、配對和設定"), card("隨身碟", "不會改動"),
+                             card("空間分配", "系統 8 GB，其餘是資料碟"), card("需要幾分鐘", "請接上電源，不要拔隨身碟")))
+            area.append(label("確認這兩件事才能繼續", "head", xalign=0, margin_top=24))
+            checks = [confirm(text, lambda: go.set_sensitive(all(c.get_active() for c in checks))) for text in (
+                "Surface 上要保留的檔案都已經備份", "已做好 Windows 復原隨身碟，或確定不再需要 Windows")]
+            area.append(grid(*checks))
+            go = button("下一步", lambda: self.install_confirm(target), "danger", "go")
             go.set_sensitive(False)
-            checks = []
-            for text in ("Surface 上要保留的檔案都已經備份",
-                         "已做好 Windows 復原隨身碟，或確定不再需要 Windows"):
-                b = Gtk.ToggleButton(focus_on_click=False)
-                b.add_css_class("option")
-                line = box(False)
-                line.append(label(text, xalign=0, hexpand=True))
-                mark = label("按一下確認", "note")
-                line.append(mark)
-                b.set_child(line)
-
-                def toggled(w, mark=mark):
-                    mark.set_label("✓ 已確認" if w.get_active() else "按一下確認")
-                    go.set_sensitive(all(c.get_active() for c in checks))
-                b.connect("toggled", toggled)
-                checks.append(b)
-                area.append(b)
-            area.append(go)
+            foot.append(go)
             checks[0].grab_focus()
         self.background(lambda: core.run(["/usr/local/sbin/surface-install", "info"]), done)
 
     def install_confirm(self, target):
-        cancel = button("取消", self.home, "choice")
-        row = box(False, gap=36, homogeneous=True, margin_top=60)
-        row.append(cancel)
-        row.append(button("清空並安裝", lambda: self.install(target), "choice", "danger"))
-        self.page("最後確認", label(f"要清空 {target['model']}（{target['gb']} GB，{target['content']}）並安裝 Phosphor 嗎？\n"
-                                "按下後就無法復原。", "warn", wrap=True, xalign=0, margin_top=40),
-                  row, back=self.install_page)
+        cancel = button("取消", self.home)
+        self.dialog(label("最後確認", "title", xalign=0),
+                    label(f"要清空 {target['model']}（{target['gb']} GB，{target['content']}）並安裝 Phosphor 嗎？\n按下後就無法復原。",
+                          "warn", wrap=True, xalign=0),
+                    pair(cancel, button("清空並安裝", lambda: self.install(target), "danger")))
         cancel.grab_focus()
 
     def install(self, target):
         self.installing = True
-        self.live = None
-        self.stop_camera()
         title = label("正在安裝 Phosphor", "title", xalign=0)
         state = label("正在準備…", "state", wrap=True, xalign=0)
         bar = Gtk.ProgressBar()
-        card = box(gap=48, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
-        card.set_size_request(1500, -1)
-        for w in (title, bar, state, label("請不要關機、拔掉電源或隨身碟。", "dim", xalign=0)):
-            card.append(w)
-        self.win.set_child(card)
+        card = self.dialog(title, bar, state, label("請不要關機、拔掉電源或隨身碟。", "dim", xalign=0))
 
         def work():
             # 把確認過的硬碟識別碼交給安裝程式，和實際的不同就不會動手
@@ -180,12 +142,12 @@ class System:
                 title.set_label("安裝完成")
                 bar.set_fraction(1)
                 state.set_label("按「關機」，等螢幕全黑後拔掉隨身碟，再按電源鍵開機。之後就不需要隨身碟了，但請留著，以後更新或修復會用到。")
-                last = button("關機", lambda: self.background(lambda: core.run(["systemctl", "poweroff"]), lambda _: None), "main", "go")
+                last = button("關機", lambda: self.background(lambda: core.run(["systemctl", "poweroff"]), lambda _: None), "main")
             else:
                 self.installing = False   # 成功時不放開，免得自動連線蓋掉說明
                 title.set_label("沒有安裝成功")
                 state.set_label(text if part is None and text else result[1][-300:] or "安裝程式沒有回應。")
-                last = button("返回", self.home, "choice")
+                last = button("返回", self.home)
             card.append(last)
             last.grab_focus()
         GLib.timeout_add_seconds(1, watch)
@@ -233,9 +195,9 @@ class System:
 
         title = label("電源", "title", xalign=0)
         note = label("", "warn", wrap=True, xalign=0, max_width_chars=20, visible=False)
-        cancel = button("取消", close, "choice")
-        buttons = [button("關機", lambda: leave("poweroff", "正在關機…"), "choice", "danger"),
-                   button("重新開機", lambda: leave("reboot", "正在重新開機…"), "choice"), cancel]
+        cancel = button("取消", close)
+        buttons = [button("關機", lambda: leave("poweroff", "正在關機…"), "danger"),
+                   button("重新開機", lambda: leave("reboot", "正在重新開機…")), cancel]
         for w in (title, note, *buttons):
             card.append(w)
         tap = Gtk.GestureClick()

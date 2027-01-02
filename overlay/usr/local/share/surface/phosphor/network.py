@@ -4,25 +4,27 @@ import time
 from gi.repository import GLib, Gtk
 
 from . import core
-from .widgets import box, button, choice, key, label, switch
+from .widgets import box, button, choice, grid, key, label, pair, track
 
 
 class Network:
     # Wi-Fi
     def wifi_page(self):
-        listing = box(gap=20)
-        scroll = Gtk.ScrolledWindow(vexpand=True, child=listing)
-        note = label("正在搜尋…", "state", wrap=True, xalign=0)
-        again = button("重新搜尋", self.wifi_page)
-        self.page("Wi-Fi", note, scroll, actions=[again])
+        area = box(gap=36)
+        state = label("正在搜尋…", "state", wrap=True, xalign=0)
+        now, _, more = self.wifi_now.partition("　")
+        on = self.wifi_now != core.WIFI_OFF
+        again = button("重新搜尋", self.wifi_page, "go")
+        area.append(state)
+        self.page("Wi-Fi", area, foot=[again],
+                  side=[label("目前連線" if on else "目前狀態", "state", xalign=0), label(now, "big", wrap=True, xalign=0), label(more, "state", xalign=0)])
         again.grab_focus()
 
         def done(result):
             ok, out = result
             nets = core.parse_wifi(out) if ok else []
-            note.set_label("點一下就能連線" if nets else out or "找不到 Wi-Fi")
-            for n in nets:
-                listing.append(choice(n["ssid"], core.wifi_note(n), lambda n=n: self.wifi_join(n), *(["now"] if n["active"] else [])))
+            state.set_label("點一下就能連線" if nets else out or "找不到 Wi-Fi，請確認附近有可用的網路。")
+            area.append(grid(*(choice(n["ssid"], core.wifi_note(n), lambda n=n: self.wifi_join(n), *(["now"] if n["active"] else [])) for n in nets)))
         self.background(lambda: core.run(["nmcli", "-t", "-f", "IN-USE,SIGNAL,FREQ,SECURITY,SSID",
                                      "device", "wifi", "list", "--rescan", "yes"]), done)
 
@@ -32,7 +34,8 @@ class Network:
         ssid = net["ssid"]
 
         def connect(password=None):
-            self.page("Wi-Fi", label(f"正在連線到 {ssid}…", "state", xalign=0), back=self.wifi_page)
+            self.page("Wi-Fi", label("正在連線，通常只要幾秒。", "state", xalign=0), back=self.wifi_page,
+                      side=[label("正在連線到", "state", xalign=0), label(ssid, "big", wrap=True, xalign=0)])
 
             def work():
                 if password is None:
@@ -60,18 +63,18 @@ class Network:
         def moonlight():
             self.home()   # 連線狀態顯示在主畫面，離開 Moonlight 後也回到那裡
             self.session("open")
-        again = button("重新搜尋", self.host_page, "main")
-        self.page("主電腦", self.finder(6),
-                  label("選好後會開始配對，請在主電腦的 Apollo 輸入畫面上的 PIN。已配對過會直接結束。", "dim", wrap=True, xalign=0),
-                  actions=[button("打開 Moonlight", moonlight), button("手動輸入", lambda: self.host_input(self.host_page)), again])
+        again = button("重新搜尋", self.host_page, "main", "go")
+        self.page("主電腦", self.finder(6, 2),
+                  side=[label("目前使用", "state", xalign=0), label(core.read_line(core.HOST_FILE) or "還沒設定", "big", wrap=True, xalign=0),
+                        label("選好後會開始配對，請在主電腦的 Apollo 輸入畫面上的 PIN。已配對過會直接結束。", "state", wrap=True, xalign=0, margin_top=24)],
+                  foot=[pair(button("手動輸入", lambda: self.host_input(self.host_page)), button("打開 Moonlight", moonlight)), again])
         again.grab_focus()
 
-    def finder(self, limit, found=lambda: None):
+    def finder(self, limit, columns, found=lambda: None):
         """自動搜尋主電腦並列成按鈕。沒找到就一直找，直到離開這個畫面。"""
-        area, rows = box(gap=28), box(gap=20)
+        area = box(gap=28)
         state = label("正在搜尋主電腦…", "state", wrap=True, xalign=0, max_width_chars=20)
         area.append(state)
-        area.append(rows)
 
         def search():
             self.background(core.find_hosts, done)
@@ -90,12 +93,14 @@ class Network:
                 GLib.timeout_add_seconds(3, retry)
                 return
             state.set_label("找到了，點一下就開始配對。")
+            rows = []
             for h in hosts[:limit]:
                 using = core.read_line(core.HOST_FILE).lower() in (h["save"].lower(), h["address"])
                 rows.append(choice(h["name"], ("目前使用　" if using else "") + h["address"],
                                    lambda h=h: self.choose_host(h["save"], h["address"]), "found"))
+            area.append(grid(*rows, columns=columns))
             if not self.popup:
-                rows.get_first_child().grab_focus()
+                rows[0].grab_focus()
             found()
         search()
         return area
@@ -184,11 +189,24 @@ class Network:
         row = box(False)
         row.append(entry)
         if secret:
-            row.append(switch("顯示密碼", True, entry.set_visibility))
-        area = box(gap=32, vexpand=True, valign=Gtk.Align.CENTER)
-        area.append(msg)
+            reveal, line = Gtk.ToggleButton(focus_on_click=False, active=True, valign=Gtk.Align.CENTER), box(False)
+            reveal.add_css_class("reveal")
+            line.append(label("顯示密碼"))
+            line.append(track())
+            reveal.set_child(line)
+            reveal.connect("toggled", lambda w: entry.set_visibility(w.get_active()))
+            row.append(reveal)
+        area = box(gap=28, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, vexpand=True)
         area.append(row)
-        self.page(title, area, pad, back=back)
+        area.append(msg)
+        deck = box(halign=Gtk.Align.CENTER)
+        deck.add_css_class("deck")
+        deck.append(pad)
+
+        def shape(tall):
+            area.set_size_request(1544 if tall else 1400, -1)
+            deck.set_size_request(1744 if tall else 2040, -1)
+        self.page(title, area, deck, back=back, shape=shape)
         entry.connect("changed", changed)
         entry.connect("activate", lambda *_: ok())
         changed()

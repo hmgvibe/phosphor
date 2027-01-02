@@ -98,7 +98,7 @@ for cmd, wait in ((f"screendump {sys.argv[2]}/first.ppm", 2), (f"screendump {sys
     s.sendall((cmd + "\n").encode()); time.sleep(wait)
 EOF
 # 等第二段測完；看到 AUTO-KEY 就按一個鍵，模擬有人碰了一下
-key=; enter=; toast=; menu=
+key=; enter=; toast=; menu=; tall=
 for i in $(seq 1 180); do
   sleep 2
   if [ "$i" -gt 60 ] && ! grep -q AUTO-BEGIN "$OUT/serial.txt"; then echo "第二段測試沒有開始"; break; fi
@@ -113,6 +113,11 @@ for i in $(seq 1 180); do
   if [ -z "$toast" ] && grep -q TOAST-SHOT "$OUT/serial.txt"; then
     toast=1
     python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5); s.sendall(f"screendump {sys.argv[2]}/toast.ppm\n".encode()); time.sleep(2)' "$W/mon" "$W" || true
+  fi
+  if [ -z "$tall" ] && grep -q PORTRAIT-SHOT "$OUT/serial.txt"; then
+    tall=1
+    python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(.5); s.sendall(f"screendump {sys.argv[2]}/raw.ppm\n".encode()); time.sleep(2)' "$W/mon" "$W" || true
+    pnmflip -rotate90 "$W/raw.ppm" > "$W/tall.ppm" || true   # 螢幕順時針轉了 90 度，轉回來才是看到的樣子
   fi
   if [ -z "$menu" ] && grep -q MOONLIGHT-SHOT "$OUT/serial.txt"; then
     menu=1
@@ -135,7 +140,7 @@ for _ in $(seq 1 100); do
 done
 echo "低電量自動關機：$poweroff"
 tr -d '\r' < "$OUT/serial.txt" | sed -n '/AUTO-BEGIN/,/AUTO-END/p'
-for n in splash splash-dirty splash-gap first home host back settings wifi power find toast moonlight; do
+for n in splash splash-dirty splash-gap first home host back settings wifi power find toast tall moonlight; do
   if [ -s "$W/$n.ppm" ]; then pnmtopng "$W/$n.ppm" > "$OUT/$n.png"; fi
 done
 
@@ -163,6 +168,7 @@ check 'camera_modules=5'
 check 'camera_plugin=ok'
 check 'camera_frames=ok'
 check 'camera_mirror=ok'
+check 'camera_turn=ok'
 check 'share_service=active'
 check 'share_name=ok'
 check 'share_refuse=ok'
@@ -175,6 +181,7 @@ for t in find find_name connect offline close blank wake blank2 resume; do check
 for t in battery charging brightness brightness_gone; do check "toast_$t=ok"; done
 check 'brightness_saved=ok'
 check 'portrait_on=ok'
+check 'portrait_kept=ok'
 check 'portrait_off=ok'
 check 'moonlight_window=ok'
 [ $poweroff = ok ] || { echo '沒有通過：低電量自動關機' >&2; bad=1; }
@@ -182,7 +189,7 @@ check 'moonlight_scale=2$'
 check 'NetworkManager=active'
 check 'nftables=active'
 # 畫面要是正確大小、底色鋪滿，而且看得到藍色主按鈕
-python3 - "$W/view.ppm" "$W/first.ppm" "$W/home.ppm" "$W/host.ppm" "$W/back.ppm" "$W/power.ppm" <<'EOF' || bad=1
+python3 - "$W/view.ppm" "$W/first.ppm" "$W/home.ppm" "$W/host.ppm" "$W/back.ppm" "$W/power.ppm" "$W/tall.ppm" <<'EOF' || bad=1
 import sys
 bad = False
 for path in sys.argv[1:6]:
@@ -212,6 +219,17 @@ red = sum(all(abs(a - b) <= 6 for a, b in zip(p, (0x8c, 0x2f, 0x39))) for p in p
 print(f"電源彈窗：關機鍵 {red:.2%}，和主畫面的差異 {diff(home, pixels(sys.argv[6])):.1%}")
 if red < .01 or diff(home, pixels(sys.argv[6])) < .5:
     print("  電源彈窗不正確"); bad = True
+# 直放：面板要在下方，而且滿到兩邊；上面都是底色
+try:
+    with open(sys.argv[7], "rb") as f:
+        f.readline(); w, h = map(int, f.readline().split()); f.readline(); d = f.read()
+    at = lambda x, y: tuple(d[3 * (w * y + x):3 * (w * y + x) + 3])
+    spots = [at(x, y) for x, y in ((60, 2500), (1760, 2500), (60, 900), (1760, 900))]
+    print(f"直放：{w}x{h} {spots}")
+    if (w, h) != (1824, 2736) or spots[0] != spots[1] or spots[2] != spots[3] or spots[0] == spots[2]:
+        print("  直放的版面不正確"); bad = True
+except (OSError, ValueError, IndexError) as e:
+    print("  沒有直放的截圖", e); bad = True
 # 日期和時鐘的筆畫左緣要和 logo 對齊（x = 112）
 with open(sys.argv[2], "rb") as f:
     f.readline(); w, h = map(int, f.readline().split()); f.readline(); d = f.read()

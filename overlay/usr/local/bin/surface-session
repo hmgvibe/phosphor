@@ -16,14 +16,11 @@ export SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy
 export QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-2}"
 mkdir -p "$CONF" "$(dirname "$LOG")"
 
-# 直放：只在主畫面按鈕開的串流中轉向，Moonlight 的選單和主畫面都維持橫放。觸控和筆會跟著轉
-turn() { swaymsg -q "output * transform $1" || true; }
 front() { swaymsg -q 'workspace number 1; [app_id="tw.surface.display"] focus' || true; }
 moonlight() {
   rc=0
   "$MOONLIGHT" "$@" > "$LOG" 2>&1 || rc=$?
   if ! running; then   # 換畫質時舊的結束、新的已經在跑，就不要切走
-    turn normal
     [ -e "$BACK" ] || front
   fi
   return $rc
@@ -76,11 +73,8 @@ case "${1:-}" in
     esac
     stop
     size=$1
-    case "$(head -n1 "$CONF/portrait" 2>/dev/null)" in
-      90|270)
-        size=${1#*x}x${1%x*}
-        swaymsg -q 'workspace number 2' || true   # 先換到空白的工作區，才不會看到主畫面歪掉
-        turn "$(head -n1 "$CONF/portrait")" ;;
+    case "$(head -n1 "$RUN/surface-turn" 2>/dev/null)" in   # 螢幕直放時，長寬對調
+      90|270) size=${1#*x}x${1%x*} ;;
     esac
     : > "$LOG"   # 先清掉上次的紀錄，surface-ui 靠它判斷有沒有斷線
     echo $$ > "$CLI"

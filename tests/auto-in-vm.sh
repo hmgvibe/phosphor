@@ -100,7 +100,7 @@ want resume "start stream,error-dialog,screen-off,screen-on,screen-off,screen-on
 # 打開真正的 Moonlight，確認介面有放大；boot-test.sh 看到 MOONLIGHT-SHOT 就截圖
 echo off > $C/auto; kill $H; pkill -KILL -x moonlight; sleep 3
 SOCK=$(ls /run/user/"$(id -u display)"/sway-ipc.*.sock | head -1)
-# 直放：串流時才轉向，結束後要轉回來
+# 直放：整個畫面都轉，主畫面換成直放的版面；boot-test.sh 看到 PORTRAIT-SHOT 就截圖。串流中和串流後都不能自己轉回來
 turned() { # 名稱、預期方向
   i=0; while [ $i -lt 15 ]; do
     t=$(as env SWAYSOCK="$SOCK" swaymsg -r -t get_outputs | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["transform"])')
@@ -110,11 +110,15 @@ turned() { # 名稱、預期方向
   echo "$1=fail 得到 $t"
 }
 echo 90 > $C/portrait
-as env SWAYSOCK="$SOCK" surface-session stream wifi > /dev/null 2>&1 &
+as env SWAYSOCK="$SOCK" surface-rotate
 turned portrait_on 90
-as env SWAYSOCK="$SOCK" surface-session stop
+sleep 3; echo PORTRAIT-SHOT; sleep 5
+as env SWAYSOCK="$SOCK" surface-session stream wifi > /dev/null 2>&1 &
+sleep 4; as env SWAYSOCK="$SOCK" surface-session stop
+turned portrait_kept 90
+rm -f $C/portrait; as env SWAYSOCK="$SOCK" surface-rotate
 turned portrait_off normal
-rm -f $C/portrait; umount /opt/moonlight/AppRun
+umount /opt/moonlight/AppRun
 as env SWAYSOCK="$SOCK" DISPLAY=:0 surface-session open > /dev/null 2>&1 &
 i=0; while [ $i -lt 40 ]; do
   as env SWAYSOCK="$SOCK" swaymsg -r -t get_tree | grep -qi '"class": "[^"]*moonlight' && break

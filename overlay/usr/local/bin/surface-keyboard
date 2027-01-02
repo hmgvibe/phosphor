@@ -488,7 +488,6 @@ def main():
     class Board:
         def __init__(self):
             self.terminal = sys.argv[1:] == ["terminal"]
-            self.place_file = PLACE_FILE + ("-terminal" if self.terminal else "")
             self.room = 0
             self.letters = True
             self.folded = False      # 使用者按了「收起」：只留一個小按鈕，按了才再打開
@@ -511,6 +510,7 @@ def main():
             monitor = Gdk.Display.get_default().get_monitors().get_item(0)
             if monitor:
                 self.size = (monitor.get_geometry().width, monitor.get_geometry().height)
+                monitor.connect("notify::geometry", lambda m, _: self.turned(m.get_geometry()))
             self.fixed = Gtk.Fixed()
             w.set_child(self.fixed)
             w.connect("realize", lambda *_: w.get_surface().connect("layout", lambda *_: self.region()))
@@ -524,7 +524,7 @@ def main():
             self.board.append(self.keys)
             self.open = touchable(label("鍵盤", "open"), self.unfold, on_release=True)
             self.open.set_visible(False)
-            self.place = read_place(ui.read_line(self.place_file), *self.size)
+            self.place = read_place(ui.read_line(self.place_file()), *self.size)
             self.fixed.put(self.board, *self.place)
             self.fixed.put(self.open, self.size[0] - 132 - 48, self.size[1] - 132 - 48)
             # 拖曳：手勢放在不會動的底層，座標才不會跟著鍵盤跑
@@ -534,6 +534,19 @@ def main():
             drag.connect("drag-end", self.drag_end)
             self.fixed.add_controller(drag)
             self.origin = None
+
+        def place_file(self):
+            """橫放、直放和終端機各自記住位置。"""
+            return PLACE_FILE + ("-terminal" if self.terminal else "") + ("-tall" if self.size[1] > self.size[0] else "")
+
+        def turned(self, g):
+            """螢幕轉向了：移到那個方向上次的位置。"""
+            self.size, self.origin = (g.width, g.height), None
+            self.place = read_place(ui.read_line(self.place_file()), *self.size)
+            self.fixed.move(self.board, *self.place)
+            self.fixed.move(self.open, self.size[0] - 132 - 48, self.size[1] - 132 - 48)
+            self.region()
+            self.reserve()
 
         def reserve(self):
             """終端機：鍵盤在下方時，請 Sway 在終端機下面留白，才不會擋住游標。"""
@@ -575,7 +588,7 @@ def main():
             if self.origin:
                 self.origin = None
                 self.region()
-                ui.write_line(self.place_file, "%d %d" % self.place)
+                ui.write_line(self.place_file(), "%d %d" % self.place)
                 self.reserve()
 
         def focus(self, active, plain=False):

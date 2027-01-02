@@ -846,9 +846,10 @@ Promise.all([a, b].map((t) => m.decodingInfo({ type: 'media-source', video: { co
 
     def test_last(self):
         last = self.ui.browser_last
-        self.assertEqual(last('{"minutes": 15, "hot": 62, "busy": 18, "video": true}'), "15 分鐘，最高 62 度，處理器平均 18%，影片由顯示晶片解碼")
+        self.assertEqual(last('{"minutes": 15, "hot": 62, "busy": 18, "video": true}'),
+                         [("時間", "15 分鐘"), ("最高溫度", "62 度"), ("處理器平均", "18%"), ("影片解碼", "由顯示晶片處理")])
         for line in ("", "[]", "{}", '{"minutes": 0, "hot": 50, "busy": 1, "video": false}'):
-            self.assertEqual(last(line), "")
+            self.assertEqual(last(line), [])
 
 
 class Keyboard(unittest.TestCase):
@@ -879,6 +880,9 @@ class Keyboard(unittest.TestCase):
             x, y = self.m.read_place(junk, *size)
             self.assertLess(y + self.m.HEIGHT, 1824)
             self.assertEqual(x, (2736 - self.m.WIDTH) // 2)
+        x, y = self.m.read_place("", 1824, 2736)      # 直放時也放得下，而且在下方中間
+        self.assertEqual((x, y), ((1824 - self.m.WIDTH) // 2, 2736 - self.m.HEIGHT - 32))
+        self.assertGreaterEqual(x, 0)
 
     def test_typing(self):
         """中文模式組字、選字；大寫、數字和密碼欄位直接輸入。"""
@@ -1213,7 +1217,7 @@ class Modules(unittest.TestCase):
         """頁面分在不同檔案，用到的 core 名稱、元件和方法都要真的存在。"""
         import ast
         core, trees = load_ui(), {p.stem: ast.parse(p.read_text(encoding="utf-8")) for p in UI.glob("*.py")}
-        widgets = {n.name for n in trees["widgets"].body if isinstance(n, (ast.FunctionDef, ast.ClassDef))} | {"ART", "EDGE", "Layer"}
+        widgets = {n.name for n in trees["widgets"].body if isinstance(n, (ast.FunctionDef, ast.ClassDef))} | {"ART", "EDGE", "PAGE", "SIDE", "Layer"}
         methods, used = [], set()
         for name, tree in trees.items():
             for n in ast.walk(tree):
@@ -1289,14 +1293,134 @@ class Flicker(unittest.TestCase):
             core.CAMERA_FILE = os.path.join(d, "camera")
             page = camera.Camera()
             page.camera = {"gst": gst, "names": ["CAMF", "CAMR"], "index": 0, "size": 0, "color": 0, "pipeline": None, "tried": 0,
-                           "note": fakegtk.Widget(), "choices": {n: fakegtk.Widget() for n in ("index", "size", "color")}}
+                           "note": fakegtk.Widget(), "choices": {"size": [fakegtk.Widget(), fakegtk.Widget()]}}
             page.start_camera()
-            page.next_camera("color")
+            page.set_camera("color", 1)
             self.assertEqual((started, colors), (["play"], [1.0, 1.3]))
-            self.assertEqual(page.camera["choices"]["color"].get_label(), "鮮豔")
             self.assertEqual(core.read_line(core.CAMERA_FILE), "CAMF 1")
-            page.next_camera("index")
+            page.set_camera("size", 0)           # 本來就是這個大小，不必重新啟動
+            page.set_camera("index", 1)
             self.assertEqual((started, colors[-1]), (["play", "stop", "play"], 1.3))
+
+
+class Layout(unittest.TestCase):
+    """用假的 GTK 走過每一頁，橫放和直放都要打得開，而且照同一套版面規則。"""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / "tests"))
+        cls.addClassCleanup(sys.path.remove, str(ROOT / "tests"))
+        cls.saved, cls.tmp = dict(sys.modules), tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        spec = importlib.util.spec_from_file_location("preview_ui", ROOT / "tools/preview-ui.py")
+        cls.preview = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.preview)
+        cls.scenes = cls.preview.fakeapp.SCENES
+
+    @classmethod
+    def tearDownClass(cls):
+        for name in set(sys.modules) - set(cls.saved):
+            if name.split(".")[0] in ("gi", "phosphor", "fakeapp", "fakegtk"):
+                del sys.modules[name]
+
+    def fake(self, tall=False):
+        return self.preview.fakeapp.Fake(tempfile.mkdtemp(dir=self.tmp.name), tall)
+
+    def test_pages(self):
+        for name in self.scenes:
+            with self.subTest(name):
+                fake = self.fake()
+                page = fake.open(name)
+                across = self.preview.draw(page)
+                side = next((w for w in page.walk() if "side" in w.css), None)
+                if side and not name.startswith(("主畫面", "電源")):
+                    content = side.parent.kids[0]
+                    for w in content.walk():      # 內容裡的按鈕和卡片至少排成兩欄，不能拉滿整排
+                        if type(w).__name__ in ("Button", "ToggleButton") and "icon" not in w.css or "card" in w.css:
+                            up, rows = w.parent, False
+                            while up is not content and not rows:
+                                rows, up = type(up).__name__ == "Grid" and max(c.cell[0] for c in up.kids) > 0 or up.k.get("homogeneous"), up.parent
+                            self.assertTrue(rows, w.texts())
+                big = [w for w in page.walk() if "go" in w.css and w.k.get("visible", True)]
+                self.assertLessEqual(len(big), 1, "主要按鈕只能有一個")
+                if big and side:      # 而且在面板的最下面
+                    w = big[0]
+                    while w is not side:
+                        self.assertIs([k for k in w.parent.kids if k.k.get("visible", True)][-1], w)
+                        w = w.parent
+                fake.app.set_tall(True)       # 開著的時候轉向，要和直放時才打開一樣
+                fresh = self.fake(True)
+                clean = lambda text: re.sub(r"\d\d:\d\d", "", text)
+                self.assertEqual(clean(self.preview.draw(fake.win.get_child())), clean(self.preview.draw(fresh.open(name))))
+                fake.app.set_tall(False)
+                self.assertEqual(clean(self.preview.draw(fake.win.get_child())), clean(across))
+
+    def test_menu_direction(self):
+        fake = self.fake()
+        menu = fake.open("菜單")
+        self.assertNotIn("自動", menu.texts())      # 沒有感應器就不提供
+        menu.click("直放")
+        fake.flush()
+        self.assertEqual((fake.core.direction(), fake.ran[-1]), ("90", ["surface-rotate", "90"]))
+        menu.click("橫放")
+        fake.flush()
+        self.assertEqual((fake.core.direction(), fake.ran[-1]), ("off", ["surface-rotate", "normal"]))
+        fake.core.tilt_sensor = lambda *a: "x"
+        fake.ran.clear()
+        fake.open("菜單").click("自動")
+        fake.flush()
+        self.assertEqual(fake.core.direction(), "auto")
+        self.assertNotIn("surface-rotate", [r[0] for r in fake.ran])
+
+    def test_follow(self):
+        """自動：連續兩次感應到同一個方向才轉；平放不動；串流中不轉。"""
+        fake = self.fake()
+        fake.open("主畫面")
+        app, ways = fake.app, iter(["90", "normal", "90", "90", "90", None, None])
+        fake.core.write_line(fake.core.PORTRAIT_FILE, "auto")
+        fake.core.read_tilt = lambda: next(ways)
+        fake.ran.clear()
+        turns = lambda: [r[1] for r in fake.ran if r[0] == "surface-rotate"]
+        for want in ([], [], [], ["90"], ["90"], ["90"], ["90"]):
+            app.follow()
+            fake.flush()
+            if turns():
+                fake.core.write_line(fake.core.TURN_FILE, "90")
+            self.assertEqual(turns(), want)
+        app.busy, app.kind = 1, "pair"
+        app.follow()          # 再讀一次就會用完而出錯
+        self.assertEqual(fake.queue, [])
+
+    def test_tilt(self):
+        ui = load_ui()
+        self.assertEqual([ui.tilt_way(*v) for v in ((0, -980, -100), (20, -600, -770), (970, 30, 50), (-950, -60, 200), (10, -20, -980), (0, 980, 0), (700, -690, 0))],
+                         ["normal", "normal", "270", "90", None, None, None])
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(ui.read_tilt(d))
+            for i, name in enumerate(("als", "accel_3d")):
+                p = pathlib.Path(d, f"iio_device{i}")      # Windows 的檔名不能有冒號
+                p.mkdir()
+                (p / "name").write_text(name + "\n")
+            self.assertIsNone(ui.read_tilt(d))          # 讀不到數字時當作沒有
+            for a, v in zip("xyz", (-950, 10, 40)):
+                (p / f"in_accel_{a}_raw").write_text(f"{v}\n")
+            self.assertEqual(ui.read_tilt(d), "90")
+
+    @unittest.skipUnless(shutil.which("bash"), "需要 bash")
+    def test_sensor_retry(self):
+        """感應器沒出現時重新綁定一次；沒有這個裝置或已經正常就什麼都不做。"""
+        script = (OVERLAY / "usr/local/sbin/surface-sensor").as_posix()
+        for device, name, want in (("0x34fc", "als", True), ("0x34fc", "accel_3d", False), ("0x1111", "als", False)):
+            with self.subTest(device + name), tempfile.TemporaryDirectory() as d:
+                d = pathlib.Path(d)
+                dev, drv, iio = d / "pci/devices/dev0", d / "pci/drivers/intel_ish_ipc", d / "iio/iio_device0"
+                for p in (dev, drv, iio):
+                    p.mkdir(parents=True)
+                (dev / "vendor").write_text("0x8086\n", newline="\n")
+                (dev / "device").write_text(device + "\n", newline="\n")
+                (iio / "name").write_text(name + "\n", newline="\n")
+                subprocess.run(["bash", "-c", 'PCI="$1/pci" IIO="$1/iio" PAUSE=0 bash "$2"', "_", d.as_posix(), script], check=True, capture_output=True)
+                self.assertEqual((drv / "bind").exists(), want)
 
 
 class BrowserPage(unittest.TestCase):
@@ -1322,10 +1446,11 @@ class BrowserPage(unittest.TestCase):
         class Page(storage.Storage):
             adding = False
 
-            def page(self, title, area, *a, **k):
+            def page(self, title, area, side=(), foot=()):
                 self.win = fakegtk.Widget()
                 self.win.top = True
-                self.win.append(area)
+                for w in (area, *side, *foot):
+                    self.win.append(w)
 
             def background(self, work, done):
                 test.waiting.append(lambda: done(work()))
@@ -1359,12 +1484,12 @@ class BrowserPage(unittest.TestCase):
         self.have(self.core.BROWSER_APP, "1.101.68")
         self.waiting.pop()()
         self.assertEqual(self.ran, [["install"]])
-        self.assertIn("Brave 1.101.68，會自動更新", app.win.texts())
+        self.assertIn("版本 1.101.68", app.win.texts())
         app.win.click("打開瀏覽器")
         self.assertEqual(self.sessions, [("browser",)])
         app.win.click("移除 Brave")
         self.assertEqual(self.waiting, [])      # 第一次只是確認
-        app.win.click("再按一次確定移除，書籤和登入狀態也會刪除")
+        app.win.click("再按一次移除，書籤和登入也會刪除")
         self.assertIn("正在移除…", app.win.texts())
         self.waiting.pop()()
         self.assertEqual(self.ran[-1], ["remove"])
@@ -1384,7 +1509,7 @@ class BrowserPage(unittest.TestCase):
         self.app.win.click("打開原本的 Firefox")
         self.assertEqual(self.sessions, [("browser", "firefox")])
         self.app.win.click("移除 Firefox")
-        self.app.win.click("再按一次確定移除，書籤和登入狀態也會刪除")
+        self.app.win.click("再按一次移除，書籤和登入也會刪除")
         self.assertIn("正在移除…", self.app.win.texts())
         self.waiting.pop()()
         self.assertEqual(self.ran, [["remove", "firefox"]])
@@ -1393,7 +1518,7 @@ class BrowserPage(unittest.TestCase):
         self.have(self.core.BROWSER_APP, "1.101.68")
         pathlib.Path(self.core.BROWSER_LAST).write_text('{"minutes": 15, "hot": 62, "busy": 18, "video": true}')
         self.app.browser_page()
-        self.assertIn("15 分鐘，最高 62 度，處理器平均 18%，影片由顯示晶片解碼", self.app.win.texts())
+        self.assertLessEqual({"最高溫度", "62 度", "由顯示晶片處理"}, set(self.app.win.texts()))
         toggle = next(w for w in self.app.win.walk() if "toggled" in w.handlers)
         self.assertTrue(toggle.get_active())
         toggle.set_active(False)
@@ -1672,7 +1797,7 @@ class Streams(unittest.TestCase):
         self.assertIsNone(ui.stream_record("", "full", False))
         na = ui.stream_record(self.STATS.replace("10 ms (variance: 10 ms)", "N/A"), "text", True, 0)
         self.assertIsNone(na["latency"])
-        self.assertEqual(ui.stream_text(na)[1], "少顯示 5.0%　中途斷線")
+        self.assertEqual(ui.stream_text(na)[1], time.strftime("%m-%d %H:%M", time.localtime(0)) + "　中途斷線　少顯示 5.0%")
         self.assertTrue(set(ui.EASIER) | set(ui.EASIER.values()) <= {q[0] for q in ui.QUALITY})
 
     def test_history(self):
@@ -1806,9 +1931,11 @@ class Session(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("bash"), "需要 bash")
     def test_portrait(self):
-        """直放時解析度的長寬對調，結束後轉回來；同時留下統計。"""
+        """螢幕直放時，串流解析度的長寬對調；同時留下統計。螢幕方向由 surface-rotate 決定，串流不會改它。"""
         script = (OVERLAY / "usr/local/bin/surface-session").as_posix()
-        for value, size, turns in (("90", "1824x2736", ["90", "normal"]), ("off", "2736x1824", ["normal"]), ("; reboot", "2736x1824", ["normal"])):
+        rotate = (OVERLAY / "usr/local/bin/surface-rotate").as_posix()
+        for value, size, turn in (("90", "1824x2736", "90"), ("270", "1824x2736", "270"), ("off", "2736x1824", "normal"), ("auto", "2736x1824", "normal"),
+                                  ("; reboot", "2736x1824", "normal")):
             with self.subTest(value), tempfile.TemporaryDirectory() as d:
                 d = pathlib.Path(d)
                 (d / "surface-display").mkdir()
@@ -1818,9 +1945,9 @@ class Session(unittest.TestCase):
                     (d / name).write_text("#!/bin/sh\n" + text + "\n", encoding="utf-8", newline="\n")
                     (d / name).chmod(0o755)
                 subprocess.run(["bash", "-c", 'cd "$1"; export PATH="$PWD:$PATH" XDG_CONFIG_HOME=. XDG_RUNTIME_DIR=. XDG_STATE_HOME=. '
-                                'MOONLIGHT="$PWD/moonlight"; sh "$2" stream text', "_", d.as_posix(), script], check=True)
+                                'MOONLIGHT="$PWD/moonlight"; sh "$3"; sh "$2" stream text', "_", d.as_posix(), script, rotate], check=True)
                 self.assertIn(f"--resolution {size} --fps 30 --bitrate 40000 --yuv444", (d / "moonlight.log").read_text(encoding="utf-8"))
-                self.assertEqual(re.findall(r"transform (\S+)", (d / "sway").read_text(encoding="utf-8")), turns)
+                self.assertEqual(re.findall(r"transform (\S+)", (d / "sway").read_text(encoding="utf-8")), [turn])
                 stats = (d / "surface-last-stream").read_text(encoding="utf-8").splitlines()
                 self.assertTrue(stats[0].isdigit() and stats[1:] == ["Global video stats", "x: 1"], stats)
 

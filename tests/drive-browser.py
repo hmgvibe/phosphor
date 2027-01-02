@@ -71,6 +71,10 @@ def swipe(x0, y0, x1, y1):
 
 
 press = [click]     # 目前用滑鼠還是手指
+# 主畫面和各頁的按鈕，座標用 tools/preview-ui.py 的預覽量出來
+MENU, FILES, CHECK, TERMINAL = (2428, 144), (1277, 996), (1277, 1499), (2493, 1416)
+SECOND, FIRST_FILE, ACTION = (1277, 460), (559, 336), (2216, 1588)     # 第二個位置、第一個檔案、面板最下面的按鈕
+TALL, WIDE = (2216, 1606), (WIDTH - 2542, 1068)           # 「直放」；直放時的「橫放」在 (1068, 2542)，換算成沒有轉向的座標
 
 
 def reach(text, limit):
@@ -140,18 +144,18 @@ reach("swipe=", 40)
 shot("swiped")
 reach("FILES", 90)
 time.sleep(1)
-touch(2445, 141, 2)       # 菜單
-touch(521, 650, 2)        # 檔案
+touch(*MENU, 2)
+touch(*FILES, 2)
 shot("files")
 hmp("device_add usb-storage,drive=stick,id=stick")   # 插上隨身碟
 reach("STICK", 60)
 time.sleep(4)
 shot("stick")
-touch(1368, 465, 2)       # 第二個位置：隨身碟
-touch(1368, 268, 1)       # 第一個檔案
+touch(*SECOND, 2)         # 隨身碟
+touch(*FIRST_FILE, 1)
 shot("picked")
-touch(1368, 268, 1)
-touch(2516, 126, 3)       # 新資料夾
+touch(*FIRST_FILE, 1)     # 取消選取，面板才會變回新資料夾
+touch(*ACTION, 3)         # 新資料夾
 shot("name")
 tap("lang")               # 前面最後用的是英文，換回中文再換回來，確認兩種都行
 tap("lang")
@@ -163,17 +167,18 @@ reach("COPIED", 90)
 time.sleep(1)
 shot("folder")
 hmp("system_powerdown", 2)   # 電源鍵回主畫面，再進檔案頁安全退出
-touch(2445, 141, 2)
-touch(521, 650, 4)
-touch(2467, 126, 2)
+touch(*MENU, 2)
+touch(*FILES, 4)
+touch(*ACTION, 2)
 reach("EJECTED", 60)
 time.sleep(3)
 shot("ejected")
 hmp("system_powerdown", 3)
-touch(2445, 141, 2)       # 菜單
+touch(*MENU, 2)
 shot("menu2")
-touch(2215, 650, 3)       # 系統檢查
-touch(2517, 1672, 1)      # 終端機
+touch(*CHECK, 3)
+shot("check")
+touch(*TERMINAL, 1)
 shot("opening")
 reach("TERMINAL", 60)
 for ch in "touch":
@@ -185,4 +190,12 @@ tap("ok")
 reach("TYPED", 60)
 shot("terminal")
 hmp("system_powerdown")
-reach("BROWSER-END", 150)
+reach("ROTATE", 120)
+touch(*MENU, 2)
+touch(*TALL, 1)
+reach("TALL", 50)
+shot("tall")              # 截圖是螢幕本身的方向，所以看起來是躺著的
+touch(*WIDE, 1)
+reach("ROTATED", 60)
+shot("wide")
+reach("BROWSER-END", 60)
