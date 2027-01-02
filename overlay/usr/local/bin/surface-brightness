@@ -6,6 +6,9 @@ set -eu
 OFF="${XDG_RUNTIME_DIR:-/tmp}/surface-screen-off"  # 存在：目前熄屏中
 WOKE="${XDG_RUNTIME_DIR:-/tmp}/surface-woke"        # 修改時間：上次亮屏的時候
 SAVE="${XDG_CONFIG_HOME:-$HOME/.config}/surface-display/brightness"   # 內容：亮度 最大值
+# 亮屏時 swayidle、電源鍵和主畫面會同時呼叫，排隊一個一個來：不會重複恢復，也不會在熄屏做到一半時插進來
+exec 9> "${XDG_RUNTIME_DIR:-/tmp}/surface-brightness.lock"
+flock -w 5 9 || true
 on() { [ -e "$OFF" ] || return 0; brightnessctl -q -c backlight -r >/dev/null; : > "$WOKE"; rm -f "$OFF"; }
 case "${1:-}" in
   up) step=5%+ ;;

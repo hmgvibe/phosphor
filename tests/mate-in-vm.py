@@ -195,7 +195,7 @@ def steps(f):
     finger((x + right) / 2, y + 100)
     yield 4
     x, y, right, bottom = pad()
-    test("note_typing", app.duo["typing"] and y > 0 and y + 100 < app.win.get_height() - 786, round(y), round(bottom))
+    test("note_typing", app.duo["typing"] and not app.duo["numbers"].get_visible() and y > 0 and y + 100 < app.win.get_height() - 786, round(y), round(bottom))
     say("SHOT note")
     yield 1.5
 

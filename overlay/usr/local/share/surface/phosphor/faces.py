@@ -105,6 +105,7 @@ class Faces:
                 duo["column"].set_margin_bottom(TYPING + 24)
                 if duo["face"] == "game" and not self.tall:      # 卡片原本比剩下的空間高，不縮的話上面會超出螢幕
                     duo["card-box"].set_size_request(WIDE, 720)
+                    duo["numbers"].set_visible(False)            # 數字也放不下，會和上面的標題疊在一起
             if not self.keyboard:
                 try:
                     self.keyboard = subprocess.Popen(["surface-keyboard"])
@@ -119,6 +120,7 @@ class Faces:
                 duo["column"].set_margin_bottom(96)
                 if duo["face"] == "game" and not self.tall:
                     duo["card-box"].set_size_request(WIDE, 1280)
+                    duo["numbers"].set_visible(True)
                 self.mate.book.save()
         focus.connect("enter", enter)
         focus.connect("leave", leave)
@@ -568,7 +570,7 @@ class Faces:
         card.set_valign(Gtk.Align.END)
         card.set_margin_end(SIDE_GAP)
         card.set_margin_start(SIDE_GAP if tall else 0)
-        duo["under"], duo["card-box"] = [beat], card
+        duo["under"], duo["card-box"], duo["numbers"] = [beat], card, block
         w = Gtk.Overlay(child=box(vexpand=True))
         for x in (area, block, card):
             w.add_overlay(x)
